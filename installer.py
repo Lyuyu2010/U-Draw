@@ -24,6 +24,8 @@ import subprocess
 import sys
 import winreg
 
+from file_association import register_project_associations
+
 APP_NAME = "U Draw"
 try:                       # build_installer.py 打包前写进来，避免版本号两处维护
     from installer_version import APP_VERSION
@@ -155,6 +157,7 @@ def install(dest: str, desktop=True, startmenu=True, progress=None):
         winreg.SetValueEx(k, "NoModify", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(k, "NoRepair", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(k, "EstimatedSize", 0, winreg.REG_DWORD, max(1, size_kb))
+    register_project_associations(target)
     return target
 
 

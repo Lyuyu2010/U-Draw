@@ -5,16 +5,21 @@ import json
 import math
 import os
 
+from preferences import DEFAULT_UNDO_LIMIT, MAX_UNDO_LIMIT
+from render_workers import composite_layers
+from project_storage import file_version, is_history_backup, write_project_snapshot
 from lazynp import np          # 惰性 numpy：启动时不需要它（省 95ms）
 import random
 import time
 import zipfile
+from collections import OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
 
 from PySide6.QtCore import QBuffer, QIODevice, QPoint, QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFontMetricsF, QImage, QPainter,
+from PySide6.QtGui import (QBrush, QColor, QFontMetricsF, QImage, QImageReader, QPainter,
                            QPainterPath, QPen, QPixmap, QPolygonF,
-                           QRadialGradient, QTextDocument, QTransform)
+                           QRadialGradient, QRegion, QTextDocument, QTransform)
 
 if __package__:
     from . import special_tips
@@ -26,6 +31,7 @@ else:
 # Layer.blend 字段保留，只为能继续读旧版 .pcdraw / 旧预设，实际不参与合成。
 BLEND_NAMES = ["正常"]
 
+CANVAS_SIZE_LIMITS = {False: (256, 16384), True: (8, 4096)}
 MAX_LAYERS = 200          # 原版不限，这里给到 200（远高于你要求的 50）
 FORMAT_ARGB = QImage.Format_ARGB32_Premultiplied
 # 笔画缓冲单独用 16 位/通道：
@@ -135,6 +141,12 @@ def new_symmetry(w: int = 0, h: int = 0) -> dict:
             "count": 6, "guides": True, "locked": False}
 
 
+@lru_cache(maxsize=23)
+def _radial_angles(count):
+    angles = (2.0 * math.pi * k / count for k in range(1, count))
+    return tuple((math.cos(a), math.sin(a), math.degrees(a)) for a in angles)
+
+
 def symmetry_targets(sym, x: float, y: float):
     """把一颗笔点展开成 [(x, y, 旋转角, 翻转位)]。
 
@@ -158,11 +170,9 @@ def symmetry_targets(sym, x: float, y: float):
     elif mode == "radial":
         n = max(2, min(24, int(sym.get("count", 6))))
         dx, dy = x - cx, y - cy
-        for k in range(1, n):
-            a = 2.0 * math.pi * k / n
-            ca, sa = math.cos(a), math.sin(a)
-            out.append((cx + dx * ca - dy * sa, cy + dx * sa + dy * ca,
-                        math.degrees(a), 0))
+        for cosine, sine, degrees in _radial_angles(n):
+            out.append((cx + dx * cosine - dy * sine, cy + dx * sine + dy * cosine,
+                        degrees, 0))
     return out
 
 
@@ -173,6 +183,11 @@ class Brush:
     name: str = "圆笔"
     kind: str = "round"
     group: str = "常用"        # 笔刷分类（预设区按分类筛选）
+    mode: str = "paint"        # 画笔可保存为擦除预设
+    grain_type: str = "paper"  # 画布坐标纹理
+    screen_coverage: float = 0.42
+    scatter_axis: str = "both"
+    min_opacity: float = 0.18   # 轻压时保留的墨量
     size: float = 24.0          # 直径（画布像素）
     opacity: float = 1.0        # 整笔浓度上限；跨笔叠色由 build_up 控制
     flow: float = 1.0           # 单个笔点的浓度（同一笔内会叠加）
@@ -208,7 +223,8 @@ class Brush:
     color_cycle: float = 240.0   # 彩虹完整色相周期的路径长度（像素）
     build_up: bool = False      # 每次落笔从当前图层叠色；关时保留跨笔上限
 
-    FIELDS = ("name", "kind", "group", "size", "opacity", "flow", "hardness", "spacing",
+    FIELDS = ("name", "kind", "group", "mode", "grain_type", "screen_coverage",
+              "scatter_axis", "min_opacity", "size", "opacity", "flow", "hardness", "spacing",
               "stabilize", "grain", "grain_scale",
               "scatter", "scatter_count", "density", "spread", "roundness", "angle",
               "size_jitter", "angle_jitter", "angle_follow", "roundness_jitter",
@@ -216,8 +232,11 @@ class Brush:
               "hue_jitter", "sat_jitter", "val_jitter", "taper", "wet",
               "pressure_size", "pressure_opacity", "press_curve", "min_size", "accumulate",
               "pattern_scale", "color_cycle", "build_up")
+    MODES = {"paint": "上色", "erase": "擦除"}
+    GRAIN_TYPES = {"paper": "细纸纹", "canvas": "布纹", "grit": "粗纸纹", "screen": "斜格网点"}
+    SCATTER_AXES = {"both": "双轴", "across": "横向", "along": "沿笔画"}
     BOOLS = ("pressure_size", "pressure_opacity", "accumulate", "build_up")
-    FLOATS = ("size", "opacity", "flow", "hardness", "spacing", "stabilize",
+    FLOATS = ("screen_coverage", "min_opacity", "size", "opacity", "flow", "hardness", "spacing", "stabilize",
               "grain", "grain_scale", "scatter", "density", "spread", "roundness", "angle",
               "size_jitter", "angle_jitter", "angle_follow", "roundness_jitter",
               "flow_jitter",
@@ -262,6 +281,13 @@ class Brush:
             setattr(b, f, v)
         if b.kind not in KINDS:
             b.kind = "round"
+        for field, choices in (("mode", cls.MODES), ("grain_type", cls.GRAIN_TYPES),
+                               ("scatter_axis", cls.SCATTER_AXES)):
+            value = getattr(b, field)
+            if not isinstance(value, str) or value not in choices:
+                setattr(b, field, next(iter(choices)))
+        b.min_opacity = _clamp(b.min_opacity)
+        b.screen_coverage = _clamp(b.screen_coverage)
         b.roundness = max(0.05, min(1.0, b.roundness))
         b.min_size = max(0.0, min(1.0, b.min_size))
         b.angle_follow = max(0.0, min(1.0, b.angle_follow))
@@ -312,16 +338,9 @@ class Brush:
         """
         a = _clamp(self.flow)
         if self.pressure_opacity:
-            # 轻压段要抬两下，否则数位板刚接触时报的 0.01~0.05 只出 5% 的墨，
-            # 屏幕上几乎看不见 —— 用户反馈的「低力度按压画不出来」就是这个。
-            #   1) pr ** 0.85：把低段整体提一档，0.5 以上几乎不变（差 2% 以内）
-            #   2) 地板 6% → 12%：保证只要有压力就有一笔看得见的墨
-            # 轻压段再垫一层底（0.18 + 0.82·pr）：满压时系数仍是 1.0，
-            # 只是把「刚接触」那一档从 5% 的墨抬到 15% 左右 —— 屏幕上才看得见。
-            pr = 0.18 + 0.82 * (_press(pressure, self.press_curve) ** 0.9)
-            # 地板 0.12 → 0.15：笔点间距修正成真正的均匀之后，细笔的墨量
-            # 比之前（间距算大、笔点偏密）少了约一成，轻压会偏淡，这里补回来。
-            a *= max(0.15, pr)
+            # 默认值保留原版轻压曲线；最小墨量由用户单独调节。
+            floor = _clamp(self.min_opacity)
+            a *= floor + (1.0 - floor) * (_press(pressure, self.press_curve) ** 0.9)
         s = self.spacing if cover is None else cover
         if 0.01 < s < 1.0:
             a = 1.0 - (1.0 - _clamp(a)) ** s
@@ -351,13 +370,14 @@ class Brush:
         s = self.spacing
         if self.kind in STAMP_KINDS:
             s *= 2.0 ** ((0.5 - _clamp(self.density)) * 2.0)
-        gap = s * self.diameter(pressure)
+        diameter = self.diameter(pressure)
+        gap = s * diameter
         # 硬且实心的笔（G 笔 / 针管笔 / 中性笔 / 圆珠笔 / 钢笔…）：
         # 相邻笔点几乎完全重合，0.4px 的密间距纯属浪费 —— 笔移动 30px 要盖 90 颗，
         # 低配电脑上就是这么掉帧的。这类笔放宽到 0.9px 起步，肉眼看不出区别，
         # 笔点数少一半以上。铅笔 / 炭笔这类半透明颗粒笔不动：它们的浓淡就是靠
         # 密笔点叠出来的，间距一变质感就变。
-        if (self.hardness >= 0.97 and self.flow >= 0.9
+        if (diameter > 2.5 and self.hardness >= 0.97 and self.flow >= 0.9
                 and self.kind not in _RANDOM_DABS
                 and self.kind not in STAMP_KINDS
                 and self.kind not in SPRAY_KINDS):
@@ -478,6 +498,42 @@ def grain_tile(level: float, scale: float, variant: int) -> QImage:
         _NOISE_CACHE.clear()
     _NOISE_CACHE[key] = img
     return img
+
+
+_MATERIAL_CACHE = {}
+
+
+def material_tile(brush):
+    """生成按画布坐标平铺的布纹、纸齿或斜格网点。"""
+    amount = round(_clamp(brush.grain) * 40) / 40
+    cell = max(2, min(256, round(brush.pattern_scale if brush.grain_type == "screen"
+                                  else brush.grain_scale)))
+    coverage = round(_clamp(brush.screen_coverage), 2)
+    key = (brush.grain_type, amount, cell, coverage)
+    if key in _MATERIAL_CACHE:
+        return _MATERIAL_CACHE[key]
+    n = cell * max(1, 128 // cell)
+    y, x = np.ogrid[:n, :n]
+    if brush.grain_type == "screen":
+        u = ((x + y + 1.0) / cell) % 1.0 - 0.5
+        v = ((x - y) / cell) % 1.0 - 0.5
+        radius = math.sqrt(coverage / math.pi)
+        mask = np.clip(0.5 + (radius - np.hypot(u, v)) * cell * 0.70, 0, 1)
+        if coverage == 0:
+            mask.fill(0)
+    elif brush.grain_type == "canvas":
+        u = 1 - abs((x + 0.5) % cell / cell - 0.5) * 2
+        v = 1 - abs((y + 0.5) % cell / cell - 0.5) * 2
+        mask = 0.14 + 0.6 * np.maximum(u, v) + 0.26 * np.minimum(u, v)
+    else:
+        mask = np.clip((_periodic_noise(n, max(2, n // cell), 8847) - 0.29) * 2.1, 0, 1)
+    alpha = np.rint(255 * (1 - amount + amount * mask)).astype(np.uint8)
+    data = np.repeat(alpha[:, :, None], 4, axis=2)
+    tile = QImage(data.tobytes(), n, n, n * 4, FORMAT_ARGB).copy()
+    if len(_MATERIAL_CACHE) >= 48:
+        _MATERIAL_CACHE.clear()
+    _MATERIAL_CACHE[key] = tile
+    return tile
 
 
 # 圆笔尖渐变的缓存：同一支笔一笔画下来，(硬度, 内圈比例, 颜色) 基本不变，
@@ -913,6 +969,45 @@ class StrokeBuffer:
         return True
 
 
+class StrokeSnapshot:
+    """Copy each block before its first write, rather than duplicating the layer."""
+    TILE = 128
+
+    def __init__(self, image_rect):
+        self.image_rect = image_rect
+        self.tiles = {}
+
+    def _blocks(self, rect):
+        n = self.TILE
+        for y in range(rect.top() // n, rect.bottom() // n + 1):
+            for x in range(rect.left() // n, rect.right() // n + 1):
+                key = (x, y)
+                bounds = QRect(x * n, y * n, n, n).intersected(self.image_rect)
+                yield key, bounds
+
+    def capture(self, image, rect):
+        for key, bounds in self._blocks(rect):
+            if key not in self.tiles:
+                self.tiles[key] = image.copy(bounds)
+
+    def draw(self, painter, rect):
+        for key, bounds in self._blocks(rect):
+            tile = self.tiles.get(key)
+            if tile is not None:
+                part = bounds.intersected(rect)
+                painter.drawImage(part, tile, part.translated(-bounds.topLeft()))
+
+    def copy(self, image, rect):
+        # Gaps between touched blocks still contain their original pixels.
+        result = image.copy(rect)
+        painter = QPainter(result)
+        painter.translate(-rect.topLeft())
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        self.draw(painter, rect)
+        painter.end()
+        return result
+
+
 class Stroke:
     """一次完整的落笔：采样 → 抖动修正 → 中点样条 → 笔点 → 整笔合成。
 
@@ -925,23 +1020,23 @@ class Stroke:
         self.layer = layer
         self.brush = brush.copy()
         self.color = QColor(color)
-        self.erase = erase
+        self.erase = erase or self.brush.mode == "erase"
         self.sym = sym
         # 缩略图只关心最后一整笔，不需要每个 move 都合成一次；
         # 否则颗粒/图案笔刷会把同一块纹理重复算 60 遍。
         self.preview = preview
         # 默认沿用跨笔浓度上限；任何参数改变都必须换会话，不能把旧纹理重算成新笔。
         # build_up 每次从当前图层起步，只在一笔内封顶。
-        sig = (tuple(sorted(self.brush.as_dict().items())), self.color.rgba(), bool(erase))
+        sig = (tuple(sorted(self.brush.as_dict().items())), self.color.rgba(), self.erase)
         sess = getattr(doc, "_stroke_session", None)
         reuse = (not self.brush.build_up and sess is not None
                  and sess.get("layer") is layer and sess.get("sig") == sig)
         if reuse:
             self.before = sess["snap"]           # 会话起点，只读
             self.buf = sess["buf"]
-            self.undo_before = layer.image.copy()   # 撤销要的是「这一笔之前」
+            self.undo_before = StrokeSnapshot(layer.image.rect())
         else:
-            self.before = layer.image.copy()
+            self.before = StrokeSnapshot(layer.image.rect())
             self.buf = StrokeBuffer(layer.image.width(), layer.image.height())
             self.undo_before = self.before
             sess = {"layer": layer, "sig": sig, "snap": self.before, "buf": self.buf}
@@ -950,6 +1045,8 @@ class Stroke:
         self._session = sess
         self.dirty = QRect()        # 整笔脏区（撤销用）
         self._pending = QRect()     # 还没合成到图层的区域
+        self._pending_region = QRegion() if sym and sym.get("mode", "off") != "off" else None
+        self.changed_region = None
 
         self.active = True
         self.travel = 0.0           # 已画长度，用于起笔渐细
@@ -1020,16 +1117,24 @@ class Stroke:
         pad = maxd * extent + spread_px * 1.5 + 4.0
         xs = [p.x() for p, _ in pts]
         ys = [p.y() for p, _ in pts]
-        box = QRectF(min(xs) - pad, min(ys) - pad,
-                     max(xs) - min(xs) + pad * 2,
-                     max(ys) - min(ys) + pad * 2).toAlignedRect()
-        # 对称镜像出去的笔点可能落在很远的地方：缓冲和脏区都要把它们圈进来，
-        # 否则镜像出来的那一半会被缓冲边界裁掉。
-        if self.sym and self.sym.get("mode", "off") != "off":
-            for pos, _pr in pts:
-                for tx, ty, _a, _f in symmetry_targets(self.sym, pos.x(), pos.y()):
-                    box = box.united(QRectF(tx - pad, ty - pad,
-                                            pad * 2, pad * 2).toAlignedRect())
+        left, right = min(xs), max(xs)
+        top, bottom = min(ys), max(ys)
+        box = QRectF(left - pad, top - pad, right - left + pad * 2,
+                     bottom - top + pad * 2).toAlignedRect()
+        if self._pending_region is not None:
+            # 旋转或镜像后的笔迹是相互分开的，保留每个分支的局部矩形。
+            corners = [symmetry_targets(self.sym, x, y)
+                       for x, y in ((left, top), (right, top), (left, bottom), (right, bottom))]
+            region = QRegion()
+            for arm in zip(*corners):
+                xs_arm = [spot[0] for spot in arm]
+                ys_arm = [spot[1] for spot in arm]
+                x0, y0 = min(xs_arm), min(ys_arm)
+                arm_box = QRectF(x0 - pad, y0 - pad, max(xs_arm) - x0 + 2 * pad,
+                                 max(ys_arm) - y0 + 2 * pad)
+                region = region.united(QRegion(arm_box.toAlignedRect()))
+            self._pending_region = self._pending_region.united(region)
+            box = region.boundingRect()
         self.buf.ensure(box)
         if self.buf.img is None:
             # 完全在画布外的轨迹也计入彩虹周期，重新入画不能跳回起始色。
@@ -1075,7 +1180,8 @@ class Stroke:
         b = self.brush
         # 角度跟随：先用「上一个笔点 → 这一个笔点」的方向更新笔尖朝向，
         # 之后所有随机量（散布 / 抖动）都在这个朝向上再叠，笔尖才是真的顺着笔画走。
-        if b.angle_follow > 0.001:
+        directional_scatter = b.scatter_axis != "both" and b.kind not in SPRAY_KINDS
+        if b.angle_follow > 0.001 or directional_scatter:
             if self._prev_pos is not None:
                 dx = pos.x() - self._prev_pos.x()
                 dy = pos.y() - self._prev_pos.y()
@@ -1129,7 +1235,7 @@ class Stroke:
             if b.pressure_opacity:
                 # 轻触 / 驱动掉帧也要留一点可见的墨；不然 alpha 会被量化成 0。
                 # 地板给小一点，浓淡压感才有足够的层次。
-                a = max(a, 0.010)
+                a = max(a, min(0.010, b.min_opacity * 0.1)) if b.flow > 0 else 0
             if b.flow_jitter > 0.001:
                 # 逐笔点的墨量抖动：间距大 / 软笔时看得到粗糙的浓淡颗粒。
                 # 不要挪到合成时去乘 —— 那会让每一小段的浓度不同，
@@ -1147,6 +1253,12 @@ class Stroke:
                     ang = random.uniform(0, math.tau)
                     px += math.cos(ang) * rr
                     py += math.sin(ang) * rr
+                elif directional_scatter:
+                    offset = random.uniform(-rad, rad)
+                    axis = self._dir + (90.0 if b.scatter_axis == "across" else 0.0)
+                    angle = math.radians(axis)
+                    px += math.cos(angle) * offset
+                    py += math.sin(angle) * offset
                 else:
                     px += random.uniform(-rad, rad)
                     py += random.uniform(-rad, rad)
@@ -1160,24 +1272,23 @@ class Stroke:
             if b.roundness_jitter > 0.001:
                 rnd = max(0.05, min(1.0, rnd + random.uniform(-1, 1) * b.roundness_jitter))
             color = self._dab_color()
-            # 1~2px 的笔：不套用抗锯齿贴图，直接落一个实心像素，
-            # 否则会淡成一片灰、看起来像「画不出来」。
-            # 只到 2.5px —— 3~5px 也走整数方块的话，压感就只剩 1/2/3/4 这几档
-            # （小笔刷「只有几档粗细」就是这么来的）。3px 以上改用贴图，
-            # 宽度可以是小数，压感才是连续的。
-            if dd <= 2.5:
-                side = max(1.0, float(int(dd + 0.5)))
-                for tx, ty, _da, _flip in symmetry_targets(self.sym, px, py):
+            if dd <= 2.5 and b.kind != "twin":
+                # 普通笔刷保留落点的小数坐标，用覆盖率写入周围像素。
+                # 1 px 圆笔落在四格交界时最多触及 2×2 格，不会涂成四个实心格。
+                dot = QRectF(-dd / 2, -dd * rnd / 2, dd, dd * rnd)
+                for tx, ty, dda, flip in symmetry_targets(self.sym, px, py):
                     p.save()
                     p.setOpacity(a)
                     p.setPen(Qt.NoPen)
                     p.setBrush(QBrush(color))
-                    p.setRenderHint(QPainter.Antialiasing, False)
-                    # 对齐整数像素：1~2px 的笔必须是干脆的实心像素，不能被半像素糊成灰边。
-                    half = int(side) // 2
-                    x0 = round(tx) - half
-                    y0 = round(ty) - half
-                    p.drawRect(QRectF(x0, y0, side, side))
+                    if rnd < 0.995:
+                        p.translate(tx, ty)
+                        p.rotate(dda)
+                        p.scale(-1.0 if flip & 1 else 1.0, -1.0 if flip & 2 else 1.0)
+                        p.rotate(ang)
+                        p.drawEllipse(dot)
+                    else:
+                        p.drawEllipse(dot.translated(tx, ty))
                     p.restore()
                 continue
             # 小笔（3~8px）直接现画一颗柔/硬圆，不走缩放贴图：
@@ -1562,9 +1673,13 @@ class Stroke:
         k = _clamp((size - 8.0) / 24.0)          # 8px 及以下 → 0，32px 以上 → 1
         level = _clamp(b.grain * (0.30 + 0.70 * k))
         gscale = max(1.0, b.grain_scale * (0.45 + 0.55 * k))
-        tile = grain_tile(level, gscale, 0)
+        if b.grain_type == "paper":
+            tile = grain_tile(level, gscale, 0)
+            ox, oy = self._grain_off
+        else:
+            tile = material_tile(b)
+            ox = oy = 0
         ts = tile.width()
-        ox, oy = self._grain_off
         q = QPainter(patch)
         q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
         x = -((r.left() + ox) % ts)
@@ -1607,12 +1722,14 @@ class Stroke:
         q.end()
         if b.kind in special_tips.MASK_KINDS:
             special_tips.apply_pattern(edge, r, b.kind, b.pattern_scale)
+        self._capture_before(r)
         p = QPainter(self.layer.image)
         p.setOpacity(_clamp(b.opacity))
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         p.drawImage(r.topLeft(), edge)
         p.end()
         self.layer.touch()
+        return r
 
     def _apply_screen(self, patch: QImage, r: QRect):
         """网点屏：把整笔按**画布坐标**打上一层圆点阵列（半色调效果）。
@@ -1671,66 +1788,79 @@ class Stroke:
         p.end()
 
     # -- 合成 -------------------------------------------------------
+    def _capture_before(self, rect):
+        self.before.capture(self.layer.image, rect)
+        if self.undo_before is not self.before:
+            self.undo_before.capture(self.layer.image, rect)
+
     def _composite(self) -> QRect:
-        r = self._pending.intersected(
-            QRect(0, 0, self.layer.image.width(), self.layer.image.height()))
-        if r.isEmpty() or self.buf.img is None:
-            self._pending = QRect()
-            return QRect()
+        bounds = QRect(0, 0, self.layer.image.width(), self.layer.image.height())
+        r = self._pending.intersected(bounds)
         self._pending = QRect()
+        self.changed_region = None
+        if self._pending_region is not None:
+            self.changed_region = self._pending_region.intersected(bounds)
+            self._pending_region = QRegion()
+        if (r.isEmpty() or self.buf.img is None
+                or (self.changed_region is not None and self.changed_region.isEmpty())):
+            return QRect()
+
+        regions = self.changed_region if self.changed_region is not None else (r,)
+        for rect in regions:
+            self._capture_before(rect)
+
         p = QPainter(self.layer.image)
+        if self.changed_region is not None:
+            p.setClipRegion(self.changed_region)
         if self._sel is not None:
-            p.setClipPath(self._sel)
+            p.setClipPath(self._sel, Qt.IntersectClip)
         p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.drawImage(r, self.before, r)
-        # 这里只乘不透明度：它是「整笔的上限」，笔内怎么叠都不会超过它。
-        # 流量已经在笔点里算过（按间距归一化），所以在同一笔里反复扫过同一处
-        # 会继续加深；只有 build_up 开启时，第二笔才从当前图层继续叠色。
+        for rect in regions:
+            self.before.draw(p, rect)
         p.setOpacity(_clamp(self.brush.opacity))
         p.setCompositionMode(QPainter.CompositionMode_DestinationOut if self.erase
                              else QPainter.CompositionMode_SourceOver)
-        src_rect = r.translated(-self.buf.rect.left(), -self.buf.rect.top())
         b = self.brush
         pattern = b.kind in special_tips.MASK_KINDS
-        needs_patch = pattern or (not self.erase and
-                       (b.flow_jitter > 0.001 or b.grain > 0.005
-                        or b.kind == "halftone"))
+        needs_patch = pattern or b.grain > 0.005 or (not self.erase and
+                      (b.flow_jitter > 0.001 or b.kind == "halftone"))
+        offset = -self.buf.rect.topLeft()
         if needs_patch:
-            patch = self.buf.img.copy(src_rect)
-            if b.flow_jitter > 0.001:
-                # 笔点叠满后浓度一律到顶，逐笔点的抖动会被吃掉；这里给整笔蒙一张
-                # 按文档坐标平铺的噪声，墨量才有「忽多忽少」的起伏（而且没有接缝）。
-                q = QPainter(patch)
-                q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-                tile = self._flow_tile()
-                ts = tile.width()
-                x = -(r.left() % ts)
-                while x < r.width():
-                    y = -(r.top() % ts)
-                    while y < r.height():
-                        q.drawImage(QPointF(x, y), tile)
-                        y += ts
-                    x += ts
-                q.end()
-            if b.grain > 0.005:
-                self._apply_grain(patch, r)
-            if b.kind == "halftone":
-                self._apply_screen(patch, r)
-            if pattern:
-                special_tips.apply_pattern(patch, r, b.kind, b.pattern_scale)
-            p.drawImage(r.topLeft(), patch)
+            for rect in regions:
+                patch = self.buf.img.copy(rect.translated(offset))
+                if b.flow_jitter > 0.001:
+                    self._mask_flow(patch, rect)
+                if b.grain > 0.005:
+                    self._apply_grain(patch, rect)
+                if b.kind == "halftone":
+                    self._apply_screen(patch, rect)
+                if pattern:
+                    special_tips.apply_pattern(patch, rect, b.kind, b.pattern_scale)
+                p.drawImage(rect.topLeft(), patch)
         else:
-            p.drawImage(r, self.buf.img, src_rect)
+            p.drawImage(r, self.buf.img, r.translated(offset))
         p.end()
         self.layer.touch()
         self.dirty = self.dirty.united(r)
         return r
 
+    def _mask_flow(self, patch, rect):
+        """取整笔固定的流量遮罩，避免相邻刷新区的浓度断开。"""
+        q = QPainter(patch)
+        q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        tile = self._flow_tile()
+        ts = tile.width()
+        for x in range(-(rect.left() % ts), rect.width(), ts):
+            for y in range(-(rect.top() % ts), rect.height(), ts):
+                q.drawImage(QPointF(x, y), tile)
+        q.end()
+
     # -- 对外 -------------------------------------------------------
     def _needs_dir(self) -> bool:
         """笔尖是不是「有朝向」的：扁笔、方头、凿头这些，方向不对就一眼看出来。"""
         b = self.brush
-        return b.angle_follow > 0.001 and b.roundness < 0.985
+        return ((b.angle_follow > 0.001 and (b.roundness < 0.985 or b.kind == "twin"))
+                or (b.scatter_axis != "both" and b.kind not in SPRAY_KINDS and b.scatter > 0))
 
     def begin(self, pos: QPointF, pressure: float) -> QRect:
         p = QPointF(pos)
@@ -1859,8 +1989,12 @@ class Stroke:
         raw = self.last_raw
         if raw is not None:
             self._finish_tail(raw)
-        self._composite()
-        self._apply_wet_final()      # 湿边：整笔画完只压一次外沿
+        final_damage = self._composite()
+        wet_damage = self._apply_wet_final()
+        if wet_damage is not None:
+            self.changed_region = QRegion(final_damage.united(wet_damage))
+        elif self.changed_region is None:
+            self.changed_region = QRegion(final_damage)
         self.active = False
         if self.dirty.isEmpty():
             return None
@@ -1869,35 +2003,100 @@ class Stroke:
             QRect(0, 0, self.layer.image.width(), self.layer.image.height()))
         if r.isEmpty():
             return None
-        edit = PixelEdit(self.layer, r, self.undo_before.copy(r),
+        edit = PixelEdit(self.layer, r, self.undo_before.copy(self.layer.image, r),
                          self.layer.image.copy(r))
         edit.from_stroke = True      # push() 见到这个标记就不清会话
         return edit
 
 
+def pixel_stamp_rect(pos, size):
+    offset = (size - 1) // 2
+    return QRect(math.floor(pos.x()) - offset, math.floor(pos.y()) - offset, size, size)
+
+
+def pixel_line(start, end):
+    x, y = math.floor(start.x()), math.floor(start.y())
+    x1, y1 = math.floor(end.x()), math.floor(end.y())
+    dx, dy = abs(x1 - x), -abs(y1 - y)
+    sx, sy = (1 if x < x1 else -1), (1 if y < y1 else -1)
+    error = dx + dy
+    while True:
+        yield QPoint(x, y)
+        if x == x1 and y == y1:
+            break
+        twice = 2 * error
+        if twice >= dy:
+            error += dy
+            x += sx
+        if twice <= dx:
+            error += dx
+            y += sy
+
+
+
+class PixelStroke:
+    """对齐像素格的方形笔尖；按 Bresenham 补齐两个输入点之间的格子。"""
+
+    changed_region = None
+
+    def __init__(self, doc, layer, size, color, erase, sym):
+        self.doc = doc
+        self.layer = layer
+        self.size = size
+        self.color = QColor(color)
+        self.erase = erase
+        self.sym = sym
+        self.previous = None
+        self.dirty = QRect()
+        self.before = QImage(layer.image)
+
+    def begin(self, pos, pressure):
+        return self.move(pos, pressure)
+
+    def move(self, pos, _pressure):
+        center = QPointF(math.floor(pos.x()) + 0.5, math.floor(pos.y()) + 0.5)
+        points = [QPointF(x, y) for x, y, _, _ in
+                  symmetry_targets(self.sym, center.x(), center.y())]
+        previous, self.previous = self.previous or points, points
+        pairs = []
+        damage = QRect()
+        for start, end in zip(previous, points):
+            if self.dirty.isEmpty() or pixel_stamp_rect(start, self.size) != pixel_stamp_rect(end, self.size):
+                bounds = pixel_stamp_rect(start, self.size).united(pixel_stamp_rect(end, self.size))
+                bounds = bounds.intersected(self.doc.snap())
+                if self.doc.has_selection():
+                    bounds = bounds.intersected(self.doc.selection.boundingRect().toAlignedRect())
+                if not bounds.isEmpty():
+                    pairs.append((start, end))
+                    damage = damage.united(bounds)
+        if not pairs:
+            return QRect()
+
+        painter = QPainter(self.layer.image)
+        if self.doc.has_selection():
+            painter.setClipPath(self.doc.selection)
+        if self.erase:
+            painter.setCompositionMode(QPainter.CompositionMode_Clear)
+        for start, end in pairs:
+            for point in pixel_line(start, end):
+                painter.fillRect(pixel_stamp_rect(point, self.size), self.color)
+        painter.end()
+        self.dirty = self.dirty.united(damage)
+        return damage
+
+    def end(self):
+        if self.dirty.isEmpty():
+            return None
+        self.layer.touch()
+        if not self.erase:
+            self.layer.has_content = True
+        return PixelEdit(self.layer, self.dirty, self.before.copy(self.dirty),
+                         self.layer.image.copy(self.dirty))
+
+
 # ---------------------------------------------------------------- 涂抹
 class SmudgeStroke:
-    """涂抹工具：把颜色「抓」进笔里，再一路拖着糊出去。
-
-    和 PS 的涂抹对齐的四条规则（也是这版重写的原因）：
-
-    ① **每一步做线性插值**：out = 画布×(1-kM) + 笔里颜色×kM（k = 力度，
-       M = 笔尖遮罩）。遮罩边缘靠拢得少、中心靠拢得多，过渡才是连续的；
-       alpha 也一起插值，所以透明图层上的硬边也能被抹柔。
-    ② **每一步的混合量按「走过一个笔径」定义**，不再按笔刷 spacing 归一化。
-       以前按 6% 间距归一化后每步只有 1.3%：8bit 下只有 3 级色阶，遮罩边缘
-       那圈（0.2×1.3% = 0.26 级）直接被四舍五入成 0 —— 落色只剩中间一块，
-       一步一道硬边，叠起来就是「暴力分层」。现在 20% 力度 ≈ 每步 10%，
-       柔边有 25 级色阶，才真的柔。
-    ③ **落点按走过的距离排**，不按事件数排。手一快事件间隔只有 2px，
-       按事件落点等于间距变成 2px，抓色/落色都快十倍，颜色瞬间被冲淡，
-       拖出来是一条发白的带子。
-    ④ **笔里的颜色每步重新抓一把**（k×0.55），并带一点模糊：抓得太少会把
-       颜色「冻」在笔里，和脚下的新颜色之间留一条硬断层；太多又变成原地糊。
-
-    它必须直接改图层像素（涂抹要读到自己刚糊过的结果），所以没走 Stroke 的
-    离屏缓冲；撤销记录仍然只存脏矩形，和画笔一样省。
-    """
+    """按笔尖行进距离搬运与混合预乘颜色，每条对称笔迹独立取样。"""
 
     # 内部间距（占直径比例）。涂抹看的是「覆盖」，不跟笔刷的 spacing 走：
     # 6% 的间距会让每步的混合量小到被 8bit 吃掉；18% 又会让每一步的笔头
@@ -1920,10 +2119,12 @@ class SmudgeStroke:
         self._grab_amount = self._k * 0.35
         self._carry = 1.0                     # 距离下一个落点还差多少（跨事件累积）
         self.sym = sym
-        self.before = layer.image.copy()      # 整层快照（撤销用，和画笔一致）
+        self.before = QImage(layer.image)    # 取色并开始写入后才分离快照
         self.dirty = QRect()
         self._pending = QRect()
         self._last = None
+        self._last_dab = None
+        self._last_diameter = 0.0
         self.active = True
         # 笔里的颜色缓冲：起笔时按**当前笔径**分配，压感变大再扩容。
         # 以前扩容是「旧内容居中不缩放」，笔里会多出一圈透明，那一圈盖到画布上
@@ -1957,7 +2158,6 @@ class SmudgeStroke:
         self._mask = mask
         a = np.frombuffer(mask.constBits(), dtype=np.uint8).reshape(n, n, 4)[..., 3]
         self._mask_arr = a.astype(np.float32) / 255.0
-        self._mask4 = self._mask_arr[..., None]
         self._mask_cache = {}
         # 大笔径下每步要算 240×240×4 个浮点，反复 new 数组会明显拖慢；
         # 这几块临时区按尺寸复用（涂抹是逐笔点的热路径）。
@@ -1991,13 +2191,8 @@ class SmudgeStroke:
         self._n = n
         self._build_mask()
 
-    def _grab(self, cx: float, cy: float, mix: float, buf):
-        """抓一把落点处的颜色，按 mix 混进笔里。透明也要抓 —— 不然涂抹永远擦不淡。
-
-        全程 numpy：区域直接从图层字节里取（出界的部分补透明），
-        和「DestinationIn 压淡 + SourceOver 叠上」相比，
-        既是真的线性插值（不会在透明边缘多压掉一截、越涂越白），也快得多。
-        """
+    def _sample(self, cx: float, cy: float):
+        """读取本次落点在涂抹前的颜色，画布外按透明处理。"""
         n = self._n
         img = self.layer.image
         W, H = img.width(), img.height()
@@ -2010,22 +2205,24 @@ class SmudgeStroke:
         if ix1 > ix0 and iy1 > iy0:
             src = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(H, W, 4)
             pa[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] = src[iy0:iy1, ix0:ix1]
-        # 注意：这里**不能**再乘一次遮罩。遮罩只在落色时用（k×M）；
-        # 笔里的颜色要是也被遮罩压过一遍，落色就成了「双重衰减」——
-        # 每步 alpha 会按 (1 - kM(1-M)) 往下掉，在同一处多抹几下画面就没了，
-        # 表现就是「涂抹越涂越像橡皮擦」。
-        m = max(0.02, min(1.0, mix))
+
+    def _grab(self, mix: float, buf):
+        n = self._n
+        out, blur = self._out, self._blur
+        sampled = self._pa
         ba = np.frombuffer(buf.bits(), dtype=np.uint8).reshape(n, n, 4)
-        out = self._out
-        blur = self._blur
-        np.multiply(ba, 1.0 - m, out=out)
-        np.multiply(pa, m, out=blur)
+        # 柔化新抓到的颜色。已带走的颜色少受反复模糊，透明边的颜料能拖得更均匀。
+        radius = max(1, min(10, int(round(self.STEP * n * 0.35))))
+        diffuse = _box_blur(sampled, radius)
+        if mix >= 1.0:
+            ba[:] = diffuse + 0.5
+            return
+        # 透明处少抓一些，仍会自然淡出；不把本次刚写入的像素再抓回笔尖。
+        coverage = diffuse[..., 3:4] / 255.0
+        weight = mix * (0.45 + 0.55 * coverage)
+        np.multiply(ba, 1.0 - weight, out=out)
+        np.multiply(diffuse, weight, out=blur)
         out += blur
-        # 每步给笔里的颜色做一次盒式模糊，半径跟着「一步走多远」走：
-        # 一步走 10px 就糊开 3~4px，相邻两次落色才叠得平、看不出梳齿；
-        # 只搬不糊的话，涂抹就只是「把一块颜色挪个位置」，看着像橡皮擦。
-        r = max(1, min(14, int(round(min(self.STEP * n, 26.0) * 0.6))))
-        out = _box_blur(out, r)
         out += 0.5
         np.clip(out, 0.0, 255.0, out=out)
         ba[:] = out
@@ -2100,15 +2297,12 @@ class SmudgeStroke:
         self.dirty = self.dirty.united(r)
         self._pending = self._pending.united(r)
 
-    def _step(self, x: float, y: float, d: float):
-        # 每个对称副本各用各的缓冲：先落色再抓色，两边互不干扰，
-        # 镜像那一半才不会每步重复同一个图案（条纹）。
-        for i, (tx, ty, _a, _flip) in enumerate(symmetry_targets(self.sym, x, y)):
-            if i >= len(self._bufs):
-                break
-            buf = self._bufs[i]
-            self._blend(tx, ty, d, self._k, buf)
-            self._grab(tx, ty, self._grab_amount, buf)
+    def _step(self, x: float, y: float, d: float, weight=1.0):
+        for buf, (tx, ty, _a, _flip) in zip(self._bufs, symmetry_targets(self.sym, x, y)):
+            self._sample(tx, ty)
+            self._blend(tx, ty, d, self._k * weight, buf)
+            self._grab(self._grab_amount * weight, buf)
+        self._last_dab = QPointF(x, y)
 
     # -- 对外 -------------------------------------------------------
     def begin(self, pos: QPointF, pressure: float) -> QRect:
@@ -2117,8 +2311,10 @@ class SmudgeStroke:
         for i, (tx, ty, _a, _f) in enumerate(symmetry_targets(self.sym, pos.x(), pos.y())):
             if i >= len(self._bufs):
                 break
-            self._grab(tx, ty, 1.0, self._bufs[i])   # 起笔：每个副本先抓满
-        self._last = QPointF(pos)
+            self._sample(tx, ty)
+            self._grab(1.0, self._bufs[i])   # 起笔：每个副本先抓满
+        self._last = self._last_dab = QPointF(pos)
+        self._last_diameter = d
         self._carry = max(1.0, min(self.STEP * d, 26.0))  # 先走满一个间距才落第一笔
         return QRect()
 
@@ -2133,18 +2329,17 @@ class SmudgeStroke:
         dist = _dist(p0, pos)
         if dist < 0.05:
             return QRect()
-        step = max(1.0, min(self.STEP * d, 26.0))
+        self._last_diameter = d
+        step = max(1.0, min(self.STEP * d, 26.0), dist / 399.0)
         # 落点必须按**走过的距离**排，不能按事件数排：手一快，事件间隔 2px，
         # 按事件落点就等于间距变成 2px —— 抓色/落色都快十倍，颜色瞬间被冲淡，
         # 拖出来的是一条发白的带子。这里跨事件累积距离，间距永远等于 STEP。
         acc = self._carry
-        guard = 0
-        while acc <= dist and guard < 400:
+        while acc <= dist:
             f = acc / dist
             self._step(p0.x() + (pos.x() - p0.x()) * f,
                        p0.y() + (pos.y() - p0.y()) * f, d)
             acc += step
-            guard += 1
         self._carry = acc - dist
         self._last = QPointF(pos)
         r = self._pending
@@ -2155,6 +2350,12 @@ class SmudgeStroke:
         if not self.active:
             return None
         self.active = False
+        if self._last is not None and self._last_dab is not None:
+            remainder = _dist(self._last_dab, self._last)
+            spacing = max(1.0, min(self.STEP * self._last_diameter, 26.0))
+            weight = min(1.0, remainder / spacing)
+            if remainder >= 0.75 and weight >= 0.15:
+                self._step(self._last.x(), self._last.y(), self._last_diameter, weight)
         if self.dirty.isEmpty():
             return None
         self.layer.has_content = True
@@ -2187,6 +2388,18 @@ class _PreviewLayer:
         pass
 
 
+def brush_test_surface(width, height, mode):
+    """擦除笔在带颜色的测试层上显示实际被擦掉的区域。"""
+    img = QImage(width, height, FORMAT_ARGB)
+    img.fill(Qt.transparent)
+    if mode == "erase":
+        painter = QPainter(img)
+        painter.fillRect(QRect(width // 16, height // 8, width * 7 // 8, height * 3 // 4),
+                         QColor("#875d53"))
+        painter.end()
+    return _PreviewLayer(img)
+
+
 def preview_image(brush: Brush, w: int, h: int, color: QColor = None,
                   ss: int = 4) -> QImage:
     """用真正的笔刷引擎在 w×h 里画一条 S 形试笔线（预设缩略图 / 预览条共用）。
@@ -2206,9 +2419,8 @@ def preview_image(brush: Brush, w: int, h: int, color: QColor = None,
     if hit is not None:
         return hit
     W, H = max(1, round(w * ss)), max(1, round(h * ss))
-    img = QImage(W, H, FORMAT_ARGB)
-    img.fill(Qt.transparent)
-    layer = _PreviewLayer(img)
+    layer = brush_test_surface(W, H, brush.mode)
+    img = layer.image
     doc = _PreviewDoc()
     # 缩略图里压一下笔尖直径，粗笔也能看清笔触轮廓；颗粒按超采样倍数放大
     b = brush.copy()
@@ -2216,7 +2428,7 @@ def preview_image(brush: Brush, w: int, h: int, color: QColor = None,
     b.grain_scale = brush.grain_scale * ss
     b.pattern_scale = brush.pattern_scale * ss
     b.color_cycle = brush.color_cycle * ss
-    b.taper = 0.0
+    b.spread = min(brush.spread * ss, H * 0.8)
     b.stabilize = 0.0
     b.wet = brush.wet
     st = Stroke(doc, layer, b, color, preview=True)
@@ -2245,28 +2457,20 @@ def preview_image(brush: Brush, w: int, h: int, color: QColor = None,
 
 # ---------------------------------------------------------------- 撤销
 class SelectionEdit:
-    """选区变化也能撤销：只记前后两个 QPainterPath，不动像素。
-
-    silent=True 表示「不把文档标成已修改」：选区变了不等于画面变了，
-    否则随便框一下就弹出「有未保存的修改」。
-    """
+    """单独改变选区的历史记录，不标记图像为已修改。"""
     kind = "selection"
     silent = True
 
     def __init__(self, doc, before, after):
-        self.before = QPainterPath(before) if before is not None else None
-        self.after = QPainterPath(after) if after is not None else None
-        self.rect = QRect(0, 0, doc.w, doc.h)
-
-    @staticmethod
-    def _apply(doc, path):
-        doc.selection = QPainterPath(path) if path is not None else None
+        self.before = before
+        self.after = after
+        self.rect = doc.snap()
 
     def undo(self, doc):
-        self._apply(doc, self.before)
+        doc.restore_selection(self.before)
 
     def redo(self, doc):
-        self._apply(doc, self.after)
+        doc.restore_selection(self.after)
 
     def label(self):
         return "选区"
@@ -2275,11 +2479,12 @@ class SelectionEdit:
 class PixelEdit:
     kind = "pixels"
 
-    def __init__(self, layer, rect: QRect, before: QImage, after: QImage):
+    def __init__(self, layer, rect: QRect, before: QImage, after: QImage, *, selection_change=None):
         self.layer = layer
         self.rect = QRect(rect)
         self.before = before
         self.after = after
+        self.selection_change = selection_change
 
     def _blit(self, img: QImage):
         p = QPainter(self.layer.image)
@@ -2289,11 +2494,15 @@ class PixelEdit:
 
     def undo(self, doc):
         self._blit(self.before)
+        if self.selection_change is not None:
+            doc.restore_selection(self.selection_change[0])
         self.layer.touch()
         doc.recompose(self.rect)
 
     def redo(self, doc):
         self._blit(self.after)
+        if self.selection_change is not None:
+            doc.restore_selection(self.selection_change[1])
         self.layer.touch()
         doc.recompose(self.rect)
 
@@ -2309,8 +2518,9 @@ class ExtEdit(PixelEdit):
     """
 
     def __init__(self, layer, rect, before, after,
-                 off_before=None, pos_before=None, off_after=None, pos_after=None):
-        super().__init__(layer, rect, before, after)
+                 off_before=None, pos_before=None, off_after=None, pos_after=None,
+                 *, selection_change=None):
+        super().__init__(layer, rect, before, after, selection_change=selection_change)
         self.off_before = off_before
         self.pos_before = QPoint(pos_before) if pos_before is not None else QPoint(0, 0)
         self.off_after = off_after
@@ -2363,12 +2573,16 @@ class LayerGroup:
 class Layer:
     _seq = 0
 
-    def __init__(self, name: str, width: int, height: int, fill: QColor = None):
+    def __init__(self, name: str, width: int, height: int, fill: QColor = None, *, image=None):
         Layer._seq += 1
         self.uid = Layer._seq
         self.name = name
-        self.image = QImage(width, height, FORMAT_ARGB)
-        self.image.fill(fill if fill is not None else Qt.transparent)
+        if image is None:
+            image = QImage(width, height, FORMAT_ARGB)
+            if image.isNull():
+                raise MemoryError(f"无法分配 {width} × {height} 的图层")
+            image.fill(fill if fill is not None else Qt.transparent)
+        self.image = image
         self.visible = True
         self.has_content = fill is not None and QColor(fill).alpha() > 0
         self.opacity = 1.0
@@ -2393,10 +2607,25 @@ class Layer:
 
     # -- 画布外内容 -------------------------------------------------
     def ext(self):
-        """完整内容图 + 它的左上角文档坐标（有画布外内容时就是那张大图）。"""
-        if self.off is not None:
-            return self.off, QPoint(self.off_pos)
-        return self.image, QPoint(0, 0)
+        """返回画布内外的完整像素和其文档坐标。"""
+        if self.off is None:
+            return self.image, QPoint(0, 0)
+        outside = QRect(self.off_pos, self.off.size())
+        bounds = outside.united(self.image.rect())
+        if bounds == outside:
+            complete = QImage(self.off)
+        else:
+            complete = QImage(bounds.size(), FORMAT_ARGB)
+            complete.fill(Qt.transparent)
+            painter = QPainter(complete)
+            painter.drawImage(self.off_pos - bounds.topLeft(), self.off)
+            painter.end()
+        # off 中的画布内像素可能早于上一次绘画或清除；画布内以当前图层为准。
+        painter = QPainter(complete)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.drawImage(-bounds.topLeft(), self.image)
+        painter.end()
+        return complete, bounds.topLeft()
 
     def set_ext(self, img: QImage, pos, w: int, h: int):
         """把一张可能超出画布的大图拆成「画布内 image」+「画布外 off」。"""
@@ -2575,12 +2804,95 @@ class TextEdit:
         return self.label_
 
 
+class ReducedComposite:
+    """缩小时先按面积平均源像素，避免双线性采样跨过细线。"""
+
+    TILE = 256
+    BYTE_LIMIT = 16 * 1024 * 1024
+
+    def __init__(self):
+        self.factor = 1
+        self.tiles = OrderedDict()
+
+    def clear(self):
+        self.tiles.clear()
+
+    def _tile_indices(self, rect):
+        for y in range(rect.top() // self.TILE, rect.bottom() // self.TILE + 1):
+            for x in range(rect.left() // self.TILE, rect.right() // self.TILE + 1):
+                yield x, y
+
+    def invalidate(self, rects):
+        if self.tiles:
+            for rect in rects:
+                for key in self._tile_indices(rect):
+                    self.tiles.pop(key, None)
+
+    def image(self, source, rect, factor):
+        if factor != self.factor:
+            self.clear()
+            self.factor = factor
+        # 所有小块共享画布原点的采样网格，局部刷新和平移时细线不会跳动。
+        bounds = QRect(
+            rect.left() // factor * factor, rect.top() // factor * factor,
+            ((rect.right() + factor) // factor - rect.left() // factor) * factor,
+            ((rect.bottom() + factor) // factor - rect.top() // factor) * factor,
+        )
+        reduced = QImage(bounds.width() // factor, bounds.height() // factor, FORMAT_ARGB)
+        if reduced.isNull():
+            return reduced, bounds
+        p = QPainter(reduced)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        edge = self.TILE // factor
+        capacity = max(1, self.BYTE_LIMIT // (4 * edge * edge))
+        for x, y in self._tile_indices(rect):
+            key = x, y
+            tile = self.tiles.get(key)
+            ox, oy = x * self.TILE, y * self.TILE
+            if tile is None:
+                # 末尾不足一个采样格时，复制边缘像素填满，保持画布边缘颜色。
+                w = min(self.TILE, source.width() - ox)
+                h = min(self.TILE, source.height() - oy)
+                padded_w = (w + factor - 1) // factor * factor
+                padded_h = (h + factor - 1) // factor * factor
+                patch = source.copy(ox, oy, padded_w, padded_h)
+                if padded_w != w or padded_h != h:
+                    pad = QPainter(patch)
+                    pad.setCompositionMode(QPainter.CompositionMode_Source)
+                    if padded_w != w:
+                        pad.drawImage(QRect(w, 0, padded_w - w, h),
+                                      source, QRect(ox + w - 1, oy, 1, h))
+                    if padded_h != h:
+                        pad.drawImage(QRect(0, h, w, padded_h - h),
+                                      source, QRect(ox, oy + h - 1, w, 1))
+                    if padded_w != w and padded_h != h:
+                        pad.fillRect(QRect(w, h, padded_w - w, padded_h - h),
+                                     source.pixelColor(ox + w - 1, oy + h - 1))
+                    pad.end()
+                tile = patch.scaled(padded_w // factor, padded_h // factor,
+                                    Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                self.tiles[key] = tile
+                if len(self.tiles) > capacity:
+                    self.tiles.popitem(last=False)
+            else:
+                self.tiles.move_to_end(key)
+            p.drawImage((ox - bounds.x()) // factor, (oy - bounds.y()) // factor, tile)
+        p.end()
+        return reduced, bounds
+
+
 # ---------------------------------------------------------------- 文档
+def trim_history(undo, redo, limit):
+    del undo[:max(0, len(undo) - limit)]
+    del redo[:max(0, len(undo) + len(redo) - limit)]
+
+
 class Document:
     def __init__(self, width: int, height: int, background: QColor = None,
-                 ppi: int = 300):
+                 ppi: int = 300, *, pixel_art: bool = False):
         self.w = int(width)
         self.h = int(height)
+        self.pixel_art = pixel_art
         # 画布分辨率（每英寸像素）。导出 PNG/JPG 时会写进文件，否则看图软件
         # 一律按 96 DPI 显示 —— 明明建的是 300dpi 的 A4，导出来却写 96。
         self.ppi = max(1, int(ppi))
@@ -2594,19 +2906,27 @@ class Document:
         self.texts = []            # TextItem：浮在图层之上的「活」文字
         self._gseq = 0
         self.selection = None      # QPainterPath（文档坐标）
+        self.selection_layer = None
         # 洋葱皮：**只影响画布显示**（走 view_image），不进 composite，
         # 否则导出的 PNG / PSD 会带着别的图层一起变淡
         self.onion = False
         self.onion_dim = 0.35
+        self.gpu_damage = None
         self._view_rev = 0         # 合成版本号：recompose 一次 +1，视图缓存据此失效
         self._view_cache = None    # (key, QImage)
+        self.reduced_composite = ReducedComposite()
+        self.undo_limit = DEFAULT_UNDO_LIMIT
         self.undo_stack = []
         self.redo_stack = []
         self.path = None
+        self.file_version = None
+        self.autosave_epoch = 0
+        self.project_history = None
         self.modified = False
         self.title = "未命名"
         self.composite = QImage(self.w, self.h, FORMAT_ARGB)
-        self.composite.fill(Qt.transparent)
+        if self.composite.isNull():
+            raise MemoryError(f"无法分配 {self.w} × {self.h} 的画布")
         self._stroke_session = None   # 见 Stroke.__init__（不透明度封顶用）
         self.recompose()
 
@@ -2977,24 +3297,36 @@ class Document:
         p.end()
 
     # -- 合成 -------------------------------------------------------
-    def recompose(self, rect: QRect = None):
-        r = self.snap() if rect is None else QRect(rect).intersected(self.snap())
+    def recompose(self, rect: QRect | QRegion | None = None):
+        canvas = self.snap()
+        region = rect.intersected(canvas) if isinstance(rect, QRegion) else None
+        r = region.boundingRect() if region is not None else (
+            canvas if rect is None else rect.intersected(canvas))
         if r.isEmpty():
             return
-        p = QPainter(self.composite)
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.fillRect(r, Qt.transparent)
-        for layer in self.layers:
-            vis, op = self.layer_state(layer)
-            if not vis or op <= 0.0:
-                continue
-            p.setOpacity(op)
-            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            p.drawImage(r, layer.image, r)
-        # 文字浮在所有图层之上：不受图层不透明度 / 锁定影响，也不会被烧进像素
+        layers = [(layer.image, opacity) for layer in self.layers
+                  for visible, opacity in (self.layer_state(layer),) if visible and opacity > 0]
+        composite_layers(self.composite, r, region, layers)
+        if self.texts:
+            self._composite_texts(self.composite, r, region)
+        self._view_rev += 1
+        if self.gpu_damage is not None:
+            if r == canvas and region is None:
+                self.gpu_damage = QRegion(canvas)
+            else:
+                self.gpu_damage |= region if region is not None else QRegion(r)
+                if self.gpu_damage.rectCount() > 256:
+                    self.gpu_damage = QRegion(canvas)
+        self.reduced_composite.invalidate(region if region is not None else (r,))
+
+    def _composite_texts(self, image, rect, region):
+        p = QPainter(image)
+        if region is not None:
+            p.setClipRegion(region)
+        else:
+            p.setClipRect(rect)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
-        p.setClipRect(r)
         for it in self.texts:
             if it.editing:
                 continue
@@ -3005,8 +3337,48 @@ class Document:
             it.draw(p)
         p.setOpacity(1.0)
         p.end()
-        # 合成变了，洋葱皮的视图缓存就过期了（版本号比逐层比对便宜得多）
-        self._view_rev += 1
+
+    def floating_preview(self, rect, layer, image, pos, focus=None):
+        """局部合成：副本在目标层内预览，保留原来的叠放顺序和不透明度。"""
+        pixels = layer.image.copy(rect)
+        painter = QPainter(pixels)
+        painter.drawImage(pos - QPointF(rect.topLeft()), image)
+        painter.end()
+
+        patch = QImage(rect.size(), FORMAT_ARGB)
+        patch.fill(Qt.transparent)
+        painter = QPainter(patch)
+        painter.translate(-rect.x(), -rect.y())
+        layers = self.layers
+        if focus is not None:
+            layers = ([l for i, l in enumerate(layers) if i not in focus]
+                      + [l for i, l in enumerate(layers) if i in focus])
+            normal_layers = {self.layers[i] for i in focus if 0 <= i < len(self.layers)}
+        for current in layers:
+            vis, opacity = self.layer_state(current)
+            if not vis or opacity <= 0.0:
+                continue
+            if focus is not None and current not in normal_layers and not current.is_bg:
+                opacity *= self.onion_dim
+            painter.setOpacity(opacity)
+            if current is layer:
+                painter.drawImage(rect.topLeft(), pixels)
+            else:
+                painter.drawImage(rect, current.image, rect)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setClipRect(rect)
+        active = self.layer
+        for item in self.texts:
+            vis, opacity = self.text_state(item)
+            if item.editing or not vis or opacity <= 0.0:
+                continue
+            if focus is not None and (active is None or item.group != active.group):
+                opacity *= self.onion_dim
+            painter.setOpacity(opacity)
+            item.draw(painter)
+        painter.end()
+        return patch
 
     # -- 视图层效果（洋葱皮）----------------------------------------
     def view_image(self, active_idx: int = None, dim: float = None,
@@ -3041,27 +3413,18 @@ class Document:
             return self._view_cache[1]
 
         img = QImage(self.w, self.h, FORMAT_ARGB)
-        img.fill(Qt.transparent)
         act = self.layers[idx] if 0 <= idx < len(self.layers) else None
         keep_layers = [self.layers[i] for i in keep_set if 0 <= i < len(self.layers)]
+        context_layers = [layer for layer in self.layers if layer not in keep_layers]
+        sources = []
+        for layer in context_layers + keep_layers:
+            visible, opacity = self.layer_state(layer)
+            if visible and opacity > 0:
+                if layer in context_layers and not layer.is_bg:
+                    opacity *= d
+                sources.append((layer.image, opacity))
+        composite_layers(img, self.snap(), None, sources)
         p = QPainter(img)
-        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        # ① 其余图层：统一乘压暗系数
-        for layer in self.layers:
-            if layer in keep_layers:
-                continue
-            vis, op = self.layer_state(layer)
-            if not vis or op <= 0.0:
-                continue
-            p.setOpacity(op if getattr(layer, "is_bg", False) else op * d)
-            p.drawImage(0, 0, layer.image)
-        # ② 要聚焦的图层：原样盖上去（按 z 序，后面的盖前面的）
-        for layer in keep_layers:
-            vis, op = self.layer_state(layer)
-            if not vis or op <= 0.0:
-                continue
-            p.setOpacity(op)
-            p.drawImage(0, 0, layer.image)
         # ③ 文字在最上层
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
@@ -3144,13 +3507,20 @@ class Document:
 
     # -- 快照 / 撤销 ------------------------------------------------
     def snapshot(self):
+        layers = [
+            (layer, QImage(layer.image),
+             QImage(layer.off) if layer.off is not None else None, QPoint(layer.off_pos),
+             {field: getattr(layer, field) for field in (
+                 "name", "visible", "opacity", "blend", "group", "locked", "is_bg", "has_content")})
+            for layer in self.layers
+        ]
         return {
-            "layers": [(l, l.image.copy(), l.name, l.visible, l.opacity, l.blend, l.group)
-                       for l in self.layers],
+            "layers": layers,
             "active": self.active,
             "groups": {gid: (g.name, g.visible, g.locked, g.expanded, g.opacity)
                        for gid, g in self.groups.items()},
             "texts": self.texts_dict(),
+            "selection": self.selection_state(),
         }
 
     def restore(self, snap):
@@ -3158,13 +3528,14 @@ class Document:
             return
         self._stroke_session = None
         layers = []
-        for item in snap["layers"]:
-            l, img, name, vis, op, blend = item[:6]
-            l.image = img.copy()
-            l.name, l.visible, l.opacity, l.blend = name, vis, op, blend
-            l.group = item[6] if len(item) > 6 else ""
-            l.touch()
-            layers.append(l)
+        for layer, image, off, pos, attrs in snap["layers"]:
+            layer.image = QImage(image)
+            layer.off = QImage(off) if off is not None else None
+            layer.off_pos = QPoint(pos)
+            for name, value in attrs.items():
+                setattr(layer, name, value)
+            layer.touch()
+            layers.append(layer)
         self.layers = layers
         self.groups = {}
         for gid, val in (snap.get("groups") or {}).items():
@@ -3172,12 +3543,17 @@ class Document:
             g.visible, g.locked, g.expanded, g.opacity = val[1], val[2], val[3], val[4]
             self.groups[gid] = g
         self.active = min(snap["active"], len(layers) - 1)
+        self.restore_selection(snap["selection"])
         if "texts" in snap:
             self.texts = [TextItem.from_dict(d) for d in (snap.get("texts") or [])]
         self.recompose()
 
     def clear_session(self):
         self._stroke_session = None
+
+    def set_undo_limit(self, limit):
+        self.undo_limit = max(1, min(MAX_UNDO_LIMIT, limit))
+        trim_history(self.undo_stack, self.redo_stack, self.undo_limit)
 
     def push(self, edit):
         if edit is None:
@@ -3187,7 +3563,7 @@ class Document:
         if not getattr(edit, "from_stroke", False):
             self._stroke_session = None
         self.undo_stack.append(edit)
-        if len(self.undo_stack) > 60:
+        if len(self.undo_stack) > self.undo_limit:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
         if not getattr(edit, "silent", False):
@@ -3206,6 +3582,8 @@ class Document:
         e = self.undo_stack.pop()
         e.undo(self)
         self.redo_stack.append(e)
+        if not getattr(e, "silent", False):
+            self.modified = True
         return True
 
     def redo(self):
@@ -3215,24 +3593,33 @@ class Document:
         e = self.redo_stack.pop()
         e.redo(self)
         self.undo_stack.append(e)
+        if not getattr(e, "silent", False):
+            self.modified = True
         return True
 
     # -- 选区 -------------------------------------------------------
     def has_selection(self) -> bool:
         return self.selection is not None and not self.selection.isEmpty()
 
+    def selection_state(self):
+        if not self.has_selection():
+            return None, None
+        layer = self.selection_layer if self.selection_layer in self.layers else None
+        return QPainterPath(self.selection), layer
+
+    def restore_selection(self, state):
+        path, layer = state
+        self.selection = QPainterPath(path) if path is not None and not path.isEmpty() else None
+        self.selection_layer = layer if self.selection is not None and layer in self.layers else None
+
     def set_selection(self, path, record: bool = True):
-        """改选区，并记一条可撤销的历史（选区本身不是像素编辑）。"""
-        before = QPainterPath(self.selection) if self.has_selection() else None
-        after = QPainterPath(path) if path is not None else None
-        if after is not None and after.isEmpty():
-            after = None
-        self.selection = QPainterPath(after) if after is not None else None
-        if not record:
-            return
-        same = ((before is None and after is None)
-                or (before is not None and after is not None and before == after))
-        if not same:
+        """改选区，并记下几何和圈选时的来源图层。"""
+        before = self.selection_state()
+        if self.pixel_art and path is not None:
+            path = pixel_selection_path(path, self.snap())
+        self.restore_selection((path, self.layer if path is not None else None))
+        after = self.selection_state()
+        if record and before != after:
             self.push(SelectionEdit(self, before, after))
 
     def clear_selection(self):
@@ -3268,39 +3655,32 @@ class Document:
         if r.isEmpty():
             return None
         out = layer.image.copy(r)
-        mask = QImage(r.size(), FORMAT_ARGB)
-        mask.fill(Qt.transparent)
-        mp = QPainter(mask)
-        mp.setRenderHint(QPainter.Antialiasing, True)
-        mp.translate(-r.x(), -r.y())
-        mp.fillPath(self.selection, QBrush(QColor(255, 255, 255, 255)))
-        mp.end()
-        cp = QPainter(out)
-        cp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-        cp.drawImage(0, 0, mask)
-        cp.end()
+        _paint_alpha_mask(out, _selection_mask(self.selection, r, not self.pixel_art),
+                          QPainter.CompositionMode_DestinationIn)
         return out, r.topLeft()
 
-    def clear_area(self):
-        layer = self.layer
+    def clear_area(self, layer=None):
+        layer = self.layer if layer is None else layer
         if layer is None or self.is_locked(layer):
             return None
-        before = layer.image.copy()
-        p = QPainter(layer.image)
         if self.has_selection():
-            p.setClipPath(self.selection)
-            r = self.selection.boundingRect().toAlignedRect()
+            r = self.selection.boundingRect().toAlignedRect().intersected(self.snap())
+            if r.isEmpty():
+                return None
+            before = layer.image.copy(r)
+            _paint_alpha_mask(layer.image, _selection_mask(self.selection, r, not self.pixel_art),
+                              QPainter.CompositionMode_DestinationOut, r.topLeft())
+            edit = PixelEdit(layer, r, before, layer.image.copy(r))
         else:
             r = self.snap()
-        p.setCompositionMode(QPainter.CompositionMode_Clear)
-        p.fillRect(r, Qt.transparent)
-        p.end()
-        if not self.has_selection():
-            layer.drop_off()        # 整层清空，画布外那部分也一起清掉
+            before = QImage(layer.image)
+            off, pos = layer.off, QPoint(layer.off_pos)
+            layer.image.fill(Qt.transparent)
+            layer.drop_off()
+            edit = ExtEdit(layer, r, before, QImage(layer.image), off, pos)
         layer.touch()
-        layer.has_content = True
         self.recompose(r)
-        return PixelEdit(layer, r, before.copy(r), layer.image.copy(r))
+        return edit
 
     def fill_area(self, color: QColor):
         layer = self.layer
@@ -3319,6 +3699,134 @@ class Document:
         layer.has_content = True
         self.recompose(r)
         return PixelEdit(layer, r, before.copy(r), layer.image.copy(r))
+
+def image_has_content(image):
+    if image.isNull():
+        return False
+    if not image.hasAlphaChannel():
+        return True
+    if image.format() != FORMAT_ARGB:
+        image = image.convertToFormat(FORMAT_ARGB)
+    data = np.frombuffer(image.constBits(), dtype=np.uint8)
+    rows = data.reshape(image.height(), image.bytesPerLine())
+    return bool(rows[:, 3:image.width() * 4:4].any())
+
+
+def _ink_bounds(image):
+    if image.isNull():
+        return QRect()
+    if not image.hasAlphaChannel():
+        return image.rect()
+    if image.format() != FORMAT_ARGB:
+        image = image.convertToFormat(FORMAT_ARGB)
+    rows = np.frombuffer(image.constBits(), dtype=np.uint8)
+    alpha = rows.reshape(image.height(), image.bytesPerLine())[:, 3:image.width() * 4:4]
+    ys = np.flatnonzero(alpha.any(axis=1))
+    if not ys.size:
+        return QRect()
+    xs = np.flatnonzero(alpha.any(axis=0))
+    return QRect(QPoint(int(xs[0]), int(ys[0])), QPoint(int(xs[-1]), int(ys[-1])))
+
+
+def _path_from_pixel_mask(mask, origin):
+    path = QPainterPath()
+    if mask.isNull():
+        return path
+    height, width = mask.height(), mask.width()
+    rows = np.frombuffer(mask.constBits(), dtype=np.uint8).reshape(height, mask.bytesPerLine())
+    cells = np.pad(rows[:, :width] != 0, 1, constant_values=False)
+
+    # 边界按顺时针方向记录，选中区域始终在边的右侧。没有选中格之间的内部边。
+    stride = width + 1
+    yy, xx = np.nonzero(cells[:-1, 1:-1] != cells[1:, 1:-1])
+    low = cells[yy + 1, xx + 1]
+    vertices = yy * stride + xx
+    edges = set(zip((vertices + ~low).tolist(), np.where(low, 0, 2).tolist()))
+    yy, xx = np.nonzero(cells[1:-1, :-1] != cells[1:-1, 1:])
+    right = cells[yy + 1, xx + 1]
+    vertices = yy * stride + xx
+    edges.update(zip((vertices + right * stride).tolist(), np.where(right, 3, 1).tolist()))
+
+    offsets = (1, stride, -1, -stride)
+    x0, y0 = origin.x(), origin.y()
+    while edges:
+        start, direction = edges.pop()
+        path.moveTo(x0 + start % stride, y0 + start // stride)
+        vertex = start + offsets[direction]
+        while vertex != start:
+            # 两格只共用一个角时，优先右转以保留各自的轮廓。
+            for turn in (1, 0, -1):
+                next_dir = (direction + turn) % 4
+                if (vertex, next_dir) in edges:
+                    break
+            edges.remove((vertex, next_dir))
+            if turn:
+                path.lineTo(x0 + vertex % stride, y0 + vertex // stride)
+            direction = next_dir
+            vertex += offsets[direction]
+        path.closeSubpath()
+    return path
+
+
+def _is_pixel_outline(path):
+    start = previous = None
+    for index in range(path.elementCount()):
+        point = path.elementAt(index)
+        if point.x != round(point.x) or point.y != round(point.y):
+            return False
+        if point.isMoveTo():
+            if previous is not None and previous.x != start.x and previous.y != start.y:
+                return False
+            start = point
+        elif not point.isLineTo() or (point.x != previous.x and point.y != previous.y):
+            return False
+        previous = point
+    return previous is None or previous.x == start.x or previous.y == start.y
+
+
+def pixel_selection_path(path, limit):
+    """把自由轮廓转换成实际参与编辑的整格像素轮廓。"""
+    bounds = path.boundingRect()
+    rect = bounds.toAlignedRect().intersected(limit)
+    if path.isEmpty() or rect.isEmpty():
+        return QPainterPath()
+
+    if rect.contains(bounds.toAlignedRect()) and _is_pixel_outline(path):
+        return path
+
+    mask = QImage(rect.size(), QImage.Format_Alpha8)
+    if mask.isNull():
+        return QPainterPath()
+    mask.fill(0)
+    painter = QPainter(mask)
+    painter.translate(-rect.x(), -rect.y())
+    painter.fillPath(path, Qt.white)
+    painter.end()
+    return _path_from_pixel_mask(mask, rect.topLeft())
+
+
+def _selection_mask(selection, rect, antialias=True):
+    """以选区的像素覆盖率生成与矩形对齐的透明蒙版。"""
+    mask = QImage(rect.size(), FORMAT_ARGB)
+    mask.fill(Qt.transparent)
+    if rect.isEmpty():
+        return mask
+    painter = QPainter(mask)
+    painter.setRenderHint(QPainter.Antialiasing, antialias)
+    painter.translate(-rect.x(), -rect.y())
+    painter.fillPath(selection, Qt.white)
+    painter.end()
+    return mask
+
+
+def _paint_alpha_mask(image, mask, mode, pos=QPoint()):
+    if mask.isNull():
+        return
+    painter = QPainter(image)
+    painter.setCompositionMode(mode)
+    painter.drawImage(pos, mask)
+    painter.end()
+
 
 def _outside_has_content(img: QImage, ox: float, oy: float, w: int, h: int,
                          step: int = 4) -> bool:
@@ -3379,9 +3887,8 @@ class MoveOp:
     def __init__(self, doc, layer):
         self.doc = doc
         self.layer = layer
-        self.sel = QPainterPath(doc.selection) if doc.has_selection() else None
-        self.full = QPainterPath()
-        self.full.addRect(QRectF(0, 0, doc.w, doc.h))
+        self.selection_before = doc.selection_state()
+        self.sel = self.selection_before[0]
         self.lost = False
         # 画布外的内容一起带着走：拖出去再拖回来，外面那部分还在。
         self.off_before = layer.off
@@ -3400,6 +3907,14 @@ class MoveOp:
         else:
             self.src = layer.image.copy()
             self.base = (0.0, 0.0)
+            canvas = self.src.rect()
+            self.selection_rect = self.sel.boundingRect().toAlignedRect().intersected(canvas)
+            if not self.selection_rect.isEmpty():
+                mask = _selection_mask(self.sel, self.selection_rect, not doc.pixel_art)
+                self.selected = self.src.copy(self.selection_rect)
+                self.remainder = self.src.copy(self.selection_rect)
+                _paint_alpha_mask(self.selected, mask, QPainter.CompositionMode_DestinationIn)
+                _paint_alpha_mask(self.remainder, mask, QPainter.CompositionMode_DestinationOut)
         # 整块铺满画布的色块：松手时离原位很近就吸回去，免得边上留一条缝
         self.snap = (self.sel is None
                      and _fills_canvas(self.src, self.base, doc.w, doc.h))
@@ -3434,7 +3949,9 @@ class MoveOp:
         return False
 
     def _snap(self, ox: float, oy: float):
-        """铺满画布的内容靠近原位时吸附回正，免得边上留一条缝。"""
+        """像素图层按整格移动；铺满画布的内容靠近原位时吸附回正。"""
+        if self.doc.pixel_art:
+            ox, oy = round(ox), round(oy)
         if not self.snap:
             return ox, oy
         sx, sy = ox, oy
@@ -3473,18 +3990,19 @@ class MoveOp:
             return dirty
         p = QPainter(img)
         p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.fillRect(dirty, Qt.transparent)
         p.setClipRect(dirty)
         if self.sel is None:
+            p.fillRect(dirty, Qt.transparent)
             p.drawImage(QPointF(ox, oy), self.src)
         else:
-            # 选区外：原样画回（限制在脏矩形内）
-            p.setClipPath(self.full.subtracted(self.sel), Qt.IntersectClip)
-            p.drawImage(0, 0, self.src)
-            # 选区内：跟着拖到新位置
-            p.setClipRect(dirty, Qt.ReplaceClip)
-            p.setClipPath(self.sel.translated(ox, oy), Qt.IntersectClip)
-            p.drawImage(QPointF(ox, oy), self.src)
+            # 先还原脏区，再从原位置拿走选中的像素。拖回原位时直接用原图，
+            # 避免抗锯齿边缘经历一次拆分和重叠。
+            p.drawImage(dirty, self.src, dirty)
+            if not self.selection_rect.isEmpty() and (abs(ox) > 0.01 or abs(oy) > 0.01):
+                origin = self.selection_rect.topLeft()
+                p.drawImage(origin, self.remainder)
+                p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                p.drawImage(QPointF(origin) + QPointF(ox, oy), self.selected)
         p.end()
         self.layer.touch()
         return dirty
@@ -3503,7 +4021,7 @@ class MoveOp:
             # 抓的是「原来那块空位」，一拖就散成好几块色块。
             if abs(ox) > 0.01 or abs(oy) > 0.01:
                 moved = self.sel.translated(ox, oy)
-                self.doc.selection = moved
+                self.doc.restore_selection((moved, self.doc.layer))
         before = self.src.copy(rect)
         after = self.layer.image.copy(rect)
         self.layer.has_content = True
@@ -3518,7 +4036,9 @@ class MoveOp:
                 self.layer.drop_off()
         return ExtEdit(self.layer, rect, before, after,
                        self.off_before, self.pos_before,
-                       self.layer.off, self.layer.off_pos)
+                       self.layer.off, self.layer.off_pos,
+                       selection_change=(self.selection_before, self.doc.selection_state())
+                       if self.sel is not None else None)
 
 
 class GroupEdit:
@@ -3546,34 +4066,32 @@ class TransformOp:
     def __init__(self, doc, layer):
         self.doc = doc
         self.layer = layer
-        self.sel = QPainterPath(doc.selection) if doc.has_selection() else None
-        self.full = QPainterPath()
-        self.full.addRect(QRectF(0, 0, doc.w, doc.h))
+        self.selection_before = doc.selection_state()
+        self.sel = self.selection_before[0]
         # 源内容带上「画布外那部分」：缩回去的时候外面还在
         src, pos = layer.ext()
         self.src_img = src
         self.src_pos = QPoint(pos)
         if self.sel is not None:
-            box = self.sel.boundingRect().toRect()
+            box = self.sel.boundingRect().toAlignedRect()
+        elif doc.pixel_art:
+            ink = _ink_bounds(src)
+            box = ink.translated(pos) if not ink.isEmpty() else QRect(pos.x(), pos.y(), 1, 1)
         else:
             box = QRect(pos.x(), pos.y(), src.width(), src.height())
         if box.width() < 1 or box.height() < 1:
             box = QRect(0, 0, doc.w, doc.h)
         self.src_rect = QRectF(box)
         self.content = src.copy(box.translated(-pos.x(), -pos.y()))
+        self._target_selection = None
         if self.sel is not None:
-            mask = QImage(box.size(), FORMAT_ARGB)
-            mask.fill(Qt.transparent)
-            mp = QPainter(mask)
-            mp.setRenderHint(QPainter.Antialiasing, True)
-            mp.translate(-box.left(), -box.top())
-            mp.fillPath(self.sel, QBrush(QColor(255, 255, 255, 255)))
-            mp.end()
-            cp = QPainter(self.content)
-            cp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-            cp.drawImage(0, 0, mask)
-            cp.end()
-        self.base = src.copy()
+            mask = _selection_mask(self.sel, box, not doc.pixel_art)
+            if doc.pixel_art:
+                self._selection_pixels = mask.convertToFormat(QImage.Format_Alpha8)
+            _paint_alpha_mask(self.content, mask, QPainter.CompositionMode_DestinationIn)
+            self.base = src.copy()
+            _paint_alpha_mask(self.base, mask, QPainter.CompositionMode_DestinationOut,
+                              box.topLeft() - self.src_pos)
         self.before = layer.image.copy()
         self.off_before = layer.off
         self.pos_before = QPoint(layer.off_pos)
@@ -3590,6 +4108,12 @@ class TransformOp:
         self.home = (QPointF(self.center), self.w, self.h, 0.0, False, False)
         # 每一步调整之前的姿态：自由变换里按 Ctrl+Z 一次退一步，而不是整件事取消
         self.steps = []
+        self.redo_steps = []
+
+    def remember_step(self, state):
+        self.steps.append(state)
+        self.redo_steps.clear()
+        trim_history(self.steps, self.redo_steps, self.doc.undo_limit)
 
     # -- 状态快照（步进撤回用）--
     def state(self):
@@ -3603,85 +4127,114 @@ class TransformOp:
         self.flip_h, self.flip_v = st[4], st[5]
 
     # -- 几何 --
+    def geometry(self):
+        if not self.doc.pixel_art:
+            return self.center, self.w, self.h
+        w, h = max(1, round(self.w)), max(1, round(self.h))
+        center = QPointF(self.center)
+        quarter = round(self.angle / 90)
+        if abs(self.angle - quarter * 90) < 1e-6:
+            hw, hh = (h / 2, w / 2) if quarter % 2 else (w / 2, h / 2)
+            center = QPointF(round(center.x() - hw) + hw, round(center.y() - hh) + hh)
+        return center, w, h
+
     def transform(self) -> QTransform:
+        center, w, h = self.geometry()
         t = QTransform()
-        t.translate(self.center.x(), self.center.y())
+        t.translate(center.x(), center.y())
         t.rotate(self.angle)
-        sx = max(0.01, self.w) / max(1.0, self.src_rect.width())
-        sy = max(0.01, self.h) / max(1.0, self.src_rect.height())
+        sx = max(0.01, w) / self.src_rect.width()
+        sy = max(0.01, h) / self.src_rect.height()
         t.scale(-sx if self.flip_h else sx, -sy if self.flip_v else sy)
         t.translate(-self.src_rect.center().x(), -self.src_rect.center().y())
         return t
 
     def handles(self):
-        hw, hh = self.w / 2.0, self.h / 2.0
+        center, w, h = self.geometry()
+        hw, hh = w / 2.0, h / 2.0
         local = [(-hw, -hh), (0, -hh), (hw, -hh), (hw, 0),
                  (hw, hh), (0, hh), (-hw, hh), (-hw, 0)]
-        rot = QTransform()
-        rot.translate(self.center.x(), self.center.y())
-        rot.rotate(self.angle)
-        rot.translate(-self.center.x(), -self.center.y())
-        return [rot.map(QPointF(self.center.x() + dx, self.center.y() + dy))
-                for dx, dy in local]
+        rot = QTransform().translate(center.x(), center.y()).rotate(self.angle)
+        return [rot.map(QPointF(dx, dy)) for dx, dy in local]
+
+    def target_selection(self):
+        if self.sel is None:
+            return None
+        t = self.transform()
+        if not self.doc.pixel_art:
+            return t.map(self.sel)
+        if self._target_selection is not None and self._target_selection[0] == t:
+            return self._target_selection[1]
+
+        # 选区用与像素内容相同的最近邻变换，旋转后的轮廓也只沿着完整的格子。
+        rect = t.mapRect(self.src_rect).toAlignedRect().intersected(self.doc.snap())
+        mask = QImage(rect.size(), QImage.Format_Alpha8)
+        if not mask.isNull():
+            mask.fill(0)
+            painter = QPainter(mask)
+            painter.translate(-rect.x(), -rect.y())
+            painter.setTransform(t, True)
+            painter.drawImage(self.src_rect.topLeft(), self._selection_pixels)
+            painter.end()
+        path = _path_from_pixel_mask(mask, rect.topLeft())
+        self._target_selection = t, path
+        return path
 
     def render(self, extended: bool = False):
-        if not extended:
-            # 拖动预览：只画到画布这么大（画布外的部分反正看不见），够快
-            img = self.layer.image
-            p = QPainter(img)
-            p.setCompositionMode(QPainter.CompositionMode_Source)
-            p.fillRect(QRectF(0, 0, img.width(), img.height()), Qt.transparent)
-            if self.sel is not None:
-                p.save()
-                p.setClipPath(self.full.subtracted(self.sel))
-                p.drawImage(self.src_pos, self.base)
-                p.restore()
-            t = self.transform()
-            # 原位原尺寸（刚进变换 / 点过「重置」）：直接 1:1 贴回去。
-            # 走平滑采样的话，边缘会被重采样磨掉一点 —— 重置完就不是「和没变换过一样」了。
-            m = (t.m11(), t.m12(), t.m21(), t.m22(), t.dx(), t.dy())
-            if (abs(m[0] - 1) < 1e-6 and abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6
-                    and abs(m[3] - 1) < 1e-6 and abs(m[4]) < 0.01 and abs(m[5]) < 0.01):
-                p.drawImage(self.src_rect.topLeft(), self.content)
-            else:
-                p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-                p.setRenderHint(QPainter.Antialiasing, True)
-                p.setTransform(t)
-                p.drawImage(self.src_rect.topLeft(), self.content)
-            p.end()
-            self.layer.touch()
-            self.layer.has_content = True
-            return
         t = self.transform()
-        # 目标区域 = 画布 ∪ 变换后的内容，这样跑到画布外的部分也能留住
-        dst = t.mapRect(self.src_rect).toAlignedRect()
-        union = dst.united(QRect(0, 0, self.doc.w, self.doc.h))
-        big = QImage(union.size(), FORMAT_ARGB)
-        big.fill(Qt.transparent)
-        p = QPainter(big)
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        p.translate(-union.x(), -union.y())
-        if self.sel is not None:
-            p.save()
-            p.setClipPath(self.full.subtracted(self.sel))
-            p.drawImage(self.src_pos, self.base)
-            p.restore()
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setTransform(t, True)
-        p.drawImage(self.src_rect.topLeft(), self.content)
-        p.end()
-        self.layer.set_ext(big, union.topLeft(), self.doc.w, self.doc.h)
+        # 原位原尺寸直接用原像素，重置不会重采样或重新混合半透明边缘。
+        unchanged = (abs(t.m11() - 1) < 1e-6 and abs(t.m12()) < 1e-6
+                     and abs(t.m21()) < 1e-6 and abs(t.m22() - 1) < 1e-6
+                     and abs(t.dx()) < 0.01 and abs(t.dy()) < 0.01)
+        if unchanged and self.sel is not None:
+            p = QPainter(self.layer.image)
+            p.setCompositionMode(QPainter.CompositionMode_Source)
+            p.drawImage(0, 0, self.before)
+            p.end()
+            if extended:
+                self.layer.off = self.off_before
+                self.layer.off_pos = QPoint(self.pos_before)
+        else:
+            if extended:
+                # 落地时也保存画布外的内容，包括原先留在边缘外的未选像素。
+                union = t.mapRect(self.src_rect).toAlignedRect().united(self.doc.snap())
+                if self.sel is not None:
+                    union = union.united(QRect(self.src_pos, self.base.size()))
+                target = QImage(union.size(), FORMAT_ARGB)
+                target.fill(Qt.transparent)
+            else:
+                target = self.layer.image
+            p = QPainter(target)
+            p.setCompositionMode(QPainter.CompositionMode_Source)
+            if extended:
+                p.translate(-union.x(), -union.y())
+            else:
+                p.fillRect(target.rect(), Qt.transparent)
+            if self.sel is not None:
+                p.drawImage(self.src_pos, self.base)
+                p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            if not unchanged:
+                p.setRenderHint(QPainter.SmoothPixmapTransform, not self.doc.pixel_art)
+                p.setRenderHint(QPainter.Antialiasing, not self.doc.pixel_art)
+                p.setTransform(t, True)
+            p.drawImage(self.src_rect.topLeft(), self.content)
+            p.end()
+            if extended:
+                self.layer.set_ext(target, union.topLeft(), self.doc.w, self.doc.h)
         self.layer.touch()
         self.layer.has_content = True
 
     # ------------------------------------------------------------ 网格变形
     def finish(self):
         self.render(extended=True)      # 落地时把画布外那部分也一起留住
+        if self.sel is not None:
+            self.doc.restore_selection((self.target_selection(), self.layer))
         rect = QRect(0, 0, self.layer.image.width(), self.layer.image.height())
         return ExtEdit(self.layer, rect, self.before, self.layer.image.copy(),
                        self.off_before, self.pos_before,
-                       self.layer.off, self.layer.off_pos)
+                       self.layer.off, self.layer.off_pos,
+                       selection_change=(self.selection_before, self.doc.selection_state())
+                       if self.sel is not None else None)
 
 
 # ---------------------------------------------------------------- 油漆桶
@@ -4041,18 +4594,21 @@ def _feather_py(img, mark, w, h, minx, miny, maxx, maxy,
 
 
 # ---------------------------------------------------------------- 文件
-def save_project(doc: Document, path: str):
+def project_snapshot(doc: Document, *, recovery=False):
+    """Capture metadata and share read-only Qt image storage with a writer."""
     manifest = {
         "format": "photocraft-draw",
         "version": 1,
         "width": doc.w,
         "height": doc.h,
+        "pixel_art": doc.pixel_art,
         "ppi": int(getattr(doc, "ppi", 300)),
         "active": doc.active,
         "groups": {gid: {"name": g.name, "visible": g.visible, "locked": g.locked,
                          "expanded": g.expanded, "opacity": g.opacity}
                    for gid, g in doc.groups.items()},
         "layers": [{"name": l.name, "visible": l.visible, "opacity": l.opacity,
+                    "locked": l.locked,
                     "blend": l.blend, "group": l.group,
                     "is_bg": bool(getattr(l, "is_bg", False)),
                     "file": f"layers/{i}.png",
@@ -4064,39 +4620,75 @@ def save_project(doc: Document, path: str):
         # 文字是「活」对象，只存参数不存像素
         "texts": doc.texts_dict(),
     }
-    tmp = path + ".tmp"
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
-        for i, l in enumerate(doc.layers):
-            buf = QBuffer()
-            buf.open(QIODevice.WriteOnly)
-            l.image.save(buf, "PNG")
-            z.writestr(f"layers/{i}.png", bytes(buf.data()))
-            buf.close()
-            if l.off is not None:
-                buf = QBuffer()
-                buf.open(QIODevice.WriteOnly)
-                l.off.save(buf, "PNG")
-                z.writestr(f"layers/{i}_off.png", bytes(buf.data()))
-                buf.close()
-    os.replace(tmp, path)
+    if recovery:
+        manifest["recovery"] = {"title": doc.title}
+    images = []
+    for i, layer in enumerate(doc.layers):
+        images.append((manifest["layers"][i]["file"], QImage(layer.image)))
+        if layer.off is not None:
+            images.append((manifest["layers"][i]["off"], QImage(layer.off)))
+    return json.dumps(manifest, ensure_ascii=False), images
+
+
+def discard_project_history(doc):
+    if doc.project_history is not None:
+        doc.project_history.discard()
+        doc.project_history = None
+
+
+def save_project(doc: Document, path: str, *, preserve_previous=False):
+    path = os.path.abspath(path)
+    same_path = doc.path is not None and os.path.normcase(doc.path) == os.path.normcase(path)
+    keep_old = (preserve_previous and (doc.modified or not same_path)
+                and (not same_path or doc.project_history is None))
+    version, history = write_project_snapshot(path, project_snapshot(doc), preserve_previous=keep_old)
+    if not same_path or not preserve_previous:
+        discard_project_history(doc)
+    if history is not None:
+        doc.project_history = history
     doc.path = path
+    doc.file_version = version
     doc.title = os.path.basename(path)
     doc.modified = False
 
 
+def _read_project_png(data):
+    buffer = QBuffer()
+    buffer.setData(data)
+    buffer.open(QIODevice.ReadOnly)
+    reader = QImageReader(buffer, b"png")
+    size = reader.size()
+    # Qt 默认只允许单张图片分配 256 MiB，而 16384²、每像素 4 字节的图层是 1024 MiB。
+    # 只在解码当前图层时，按这张图片的实际尺寸临时提高上限。
+    limit = QImageReader.allocationLimit()
+    memory_mib = (size.width() * size.height() * 4 + (1 << 20) - 1) >> 20
+    canvas_cap = (CANVAS_SIZE_LIMITS[False][1] ** 2 * 4) >> 20
+    bump = size.isValid() and 0 < limit < memory_mib <= canvas_cap
+    if bump:
+        QImageReader.setAllocationLimit(memory_mib)
+    try:
+        image = reader.read()
+    finally:
+        if bump:
+            QImageReader.setAllocationLimit(limit)
+    if image.isNull():
+        raise ValueError(f"无法读取项目图层：{reader.errorString()}")
+    image.convertTo(FORMAT_ARGB)
+    return image
+
+
 def load_project(path: str) -> Document:
+    path = os.path.abspath(path)
+    version = file_version(path)
     with zipfile.ZipFile(path, "r") as z:
         manifest = json.loads(z.read("manifest.json").decode("utf-8"))
         doc = Document(manifest["width"], manifest["height"],
-                       ppi=int(manifest.get("ppi", 300)))
+                       ppi=int(manifest.get("ppi", 300)),
+                       pixel_art=manifest.get("pixel_art", False) is True)
         doc.layers = []
         for meta in manifest["layers"]:
-            layer = Layer(meta["name"], doc.w, doc.h)
-            data = z.read(meta["file"])
-            img = QImage()
-            img.loadFromData(data, "PNG")
-            layer.image = img.convertToFormat(FORMAT_ARGB)
+            layer = Layer(meta["name"], doc.w, doc.h,
+                          image=_read_project_png(z.read(meta["file"])))
             layer.visible = meta.get("visible", True)
             layer.has_content = True
             layer.opacity = float(meta.get("opacity", 1.0))
@@ -4104,15 +4696,13 @@ def load_project(path: str) -> Document:
             layer.group = meta.get("group", "")
             # 老版本没有 is_bg：把最底下那张（或名字还叫「背景」的那张）认成背景层。
             layer.is_bg = bool(meta.get("is_bg", len(doc.layers) == 0))
+            layer.locked = bool(meta.get("locked", layer.is_bg and "已锁定" in layer.name))
             off_file = meta.get("off")
             if off_file:
                 try:
-                    off = QImage()
-                    off.loadFromData(z.read(off_file), "PNG")
-                    if not off.isNull():
-                        layer.off = off.convertToFormat(FORMAT_ARGB)
-                        layer.off_pos = QPoint(int(meta.get("off_x", 0)),
-                                               int(meta.get("off_y", 0)))
+                    layer.off = _read_project_png(z.read(off_file))
+                    layer.off_pos = QPoint(int(meta.get("off_x", 0)),
+                                           int(meta.get("off_y", 0)))
                 except KeyError:
                     pass
             doc.layers.append(layer)
@@ -4127,11 +4717,13 @@ def load_project(path: str) -> Document:
     if not doc.layers:
         doc.layers = [Layer("背景", doc.w, doc.h, QColor(255, 255, 255, 255))]
         doc.layers[0].is_bg = True
-    if not any(getattr(l, "is_bg", False) for l in doc.layers):
-        doc.layers[0].is_bg = True      # 兜底：任何文档都要有一张可复位的背景层
     doc.active = min(manifest.get("active", len(doc.layers) - 1), len(doc.layers) - 1)
-    doc.path = path
+    archived = is_history_backup(path)
+    doc.path = None if archived else path
+    doc.file_version = None if archived else version
     doc.title = os.path.basename(path)
+    if archived:
+        doc.title = f"备份 · {doc.title}"
     doc.modified = False
     doc.recompose()
     return doc

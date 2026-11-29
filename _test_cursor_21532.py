@@ -69,7 +69,7 @@ check("拖出画布后 _inside=False", c._inside is False, c._inside)
 check("光标圈矩形为空", c._cursor_rect().isEmpty())
 
 # ---- 4. 轻压能画出看得见的线 ----
-named = {b.name: b for b in brushes.DEFAULTS}
+named = brushes.BUILTIN
 
 
 def darkest(name, pressure):

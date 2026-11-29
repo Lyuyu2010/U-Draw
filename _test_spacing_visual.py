@@ -50,7 +50,7 @@ def diff(a, b, w, h):
     return worst, total / (w * h)
 
 
-NAMED = {b.name: b for b in brushes.DEFAULTS}
+NAMED = brushes.BUILTIN
 # 一条快笔：横向拉长 + 轻微起伏（模拟快速运笔）
 path = [(20 + i * 12, 70 + (i % 4) * 3) for i in range(31)]
 

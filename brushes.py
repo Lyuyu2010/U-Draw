@@ -24,15 +24,16 @@ from core import Brush
 # 分类顺序：预设区按这个顺序显示标签
 GROUPS = ["基础", "铅笔", "勾线", "炭笔粉笔", "马克笔", "水彩", "油画",
           "蜡笔色粉", "喷枪", "纹理", "漫画网点", "毛发织物", "植被花卉",
-          "图案装饰", "光效天气", "特效", "印章形状", "我的"]
+          "图案装饰", "光效天气", "特效", "印章形状", "修整", "我的"]
 
 RECENT_GROUP = "__recent__"
+BUILTIN_GROUP = "__builtin__"
 FAVORITE_GROUP = "常用"
 RECENT_LIMIT = 32
 FAVORITE_LIMIT = 64
 # 旧版「常用」分类里的六支笔，首次升级时迁移成可编辑的常用收藏。
-DEFAULT_FAVORITES = ("硬圆笔", "软圆笔", "硬圆压感笔", "软圆压感笔",
-                     "平涂圆笔", "柔边喷枪")
+_OLD_FAVORITES = ("硬圆笔", "软圆笔", "硬圆压感笔", "软圆压感笔", "平涂圆笔", "柔边喷枪")
+DEFAULT_FAVORITES = ("G 笔", "素描铅笔", "平涂圆笔", "水彩湿边笔", "油画笔", "柔边喷枪")
 _LIBRARY_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "photocraft-draw.user-brushes")
 
 # 用户自建 / 导入的笔默认落在这一组
@@ -53,7 +54,7 @@ def _b(group, name, kind="round", **kw) -> Brush:
     return b
 
 
-DEFAULTS = [
+_ORIGINAL_DEFAULTS = [
     # ================================================================ 常用
     # 平时画东西最常用的几支：软硬圆笔 + 压感版 + 平涂
     _b("基础", "硬圆笔", "round", size=28, hardness=1.0, opacity=1.0, flow=1.0,
@@ -421,14 +422,44 @@ STUDIO_DEFAULTS = [
     _b("光效天气", "霓虹光芯", "neon", size=38, spacing=0.04, flow=0.95, min_size=0.5),
     _b("光效天气", "连续彩虹", "rainbow", size=26, spacing=0.03, color_cycle=240, flow=1.0, min_size=0.5),
 ]
-DEFAULTS.extend(STUDIO_DEFAULTS)
+_ORIGINAL_DEFAULTS.extend(STUDIO_DEFAULTS)
+BUILTIN = {b.name: b for b in _ORIGINAL_DEFAULTS}
+# 历史笔型继续可读，内置库只列工作中用途不同的预设。
+_WORKING_PRESETS = (
+    "硬圆笔", "软圆笔", "平涂圆笔", "素描铅笔", "2B 铅笔", "素描侧锋",
+    "G 笔", "针管笔", "斜切书法笔", "枯墨飞白", "炭条侧涂", "破碎色粉",
+    "方头马克笔", "酒精马克笔", "水彩湿边笔", "盐析水彩", "水粉笔",
+    "油画笔", "平口排刷", "刀锋刮痕", "柔边喷枪", "喷点笔",
+)
+# 从上一版「我的」中恢复到对应的出厂分类。
+_PROMOTED_PRESETS = (
+    "HB 铅笔", "机械铅笔", "速写铅笔", "钢笔", "圆珠笔", "中性笔", "毛笔勾线",
+    "粉笔", "速写笔", "方头硬笔", "丙烯笔", "油彩拖笔",
+    "细雾喷枪", "大喷枪", "闪光点", "雨点笔", "霓虹光芯",
+)
+_REMOVED_PRESETS = (
+    "硬圆压感笔", "火星笔", "树叶笔", "花瓣笔", "弧形发丝束", "交叉排线纹", "连续彩虹",
+)
+_PREVIOUS_MIGRATION_IDS = {
+    str(uuid.uuid5(_LIBRARY_NAMESPACE, "legacy:" + name)): name
+    for name in (*_PROMOTED_PRESETS, *_REMOVED_PRESETS)
+}
+_NEW_PRESETS = (
+    _b("勾线", "双线车线笔", "twin", size=31, hardness=0.97, spacing=0.06,
+       roundness=0.76, angle_follow=1.0, stabilize=0.22, pressure_size=False),
+    _b("漫画网点", "漫画网点笔", size=68, hardness=0.98, spacing=0.09,
+       grain=1.0, grain_type="screen", pattern_scale=10, screen_coverage=0.43,
+       pressure_size=False),
+    _b("修整", "纸纹提亮橡皮", size=42, hardness=0.34, spacing=0.09, flow=0.80,
+       opacity=0.76, grain=1.0, grain_type="grit", grain_scale=4, mode="erase",
+       pressure_opacity=True, min_opacity=0.12, build_up=True),
+)
+BUILTIN.update((b.name, b) for b in _NEW_PRESETS)
+DEFAULTS = [BUILTIN[name] for name in _WORKING_PRESETS] + list(_NEW_PRESETS)
+DEFAULTS.extend(BUILTIN[name] for name in _PROMOTED_PRESETS)
+_CURATED = frozenset(b.name for b in DEFAULTS)
+PREFERRED_KINDS = frozenset(b.kind for b in DEFAULTS)
 
-_CURATED_LEGACY = frozenset((
-    "硬圆笔", "软圆笔", "硬圆压感笔", "平涂圆笔", "素描铅笔", "素描侧锋", "彩色铅笔",
-    "G 笔", "针管笔", "毛笔勾线", "美工笔", "炭笔", "软炭条", "粉笔",
-    "方头马克笔", "淡彩马克笔", "水彩笔", "水彩湿边笔", "水粉笔", "油画笔",
-    "猪鬃刷", "蜡笔", "蜡笔侧涂", "喷点笔", "细雾喷枪", "大喷枪", "网点笔",
-    "星光笔", "星星笔", "气泡笔", "飞溅笔", "树叶笔", "烟雾"))
 _SPECIAL_KINDS = frozenset(b.kind for b in STUDIO_DEFAULTS) | frozenset((
     "spray", "splatter", "leaf", "grass", "star", "sparkle", "bubble", "ring", "halftone"))
 _DESCRIPTIONS = {
@@ -451,7 +482,7 @@ _DESCRIPTIONS = {
 
 def is_curated(brush):
     origin = getattr(brush, "origin", None)
-    return origin is None or origin in _CURATED_LEGACY or origin in {b.name for b in STUDIO_DEFAULTS}
+    return origin is None or origin in _CURATED
 
 
 def is_special(brush):
@@ -459,11 +490,14 @@ def is_special(brush):
 
 
 def brush_description(brush):
-    return _DESCRIPTIONS.get(brush.kind, "原版兼容预设；同家族的参数变体可在全部视图查看")
+    if brush.mode == "erase" and brush.grain > 0:
+        return "保留纸纹的颗粒擦除，适合从石墨、炭笔和粉彩中提亮"
+    if brush.grain_type == "screen" and brush.grain > 0:
+        return "对齐画布的斜格网点；可单独调整网点尺寸和覆盖比例"
+    if brush.kind == "twin":
+        return "一笔画出两道并行线，适合衣物车线和双线轮廓"
+    return _DESCRIPTIONS.get(brush.kind, "")
 
-
-# 名字 → 内置默认参数（「重置」用），不改旧origin标识，兼容已保存的改名和参数。
-BUILTIN = {b.name: b for b in DEFAULTS}
 
 # 分类 → 内置笔数量（预设区标签上显示）
 GROUP_COUNT = {}
@@ -523,6 +557,32 @@ def user_file() -> str:
     return os.path.join(user_dir(), "user_brushes.json")
 
 
+def _promote_previous_presets(items, meta, edits):
+    """用上一版生成的稳定 ID 识别预设，保留另外自建的同名笔刷。"""
+    remap = {"builtin:" + name: None for name in _REMOVED_PRESETS}
+    custom = []
+    for item in items:
+        origin = _PREVIOUS_MIGRATION_IDS.get(str(item.get("_library_id")))
+        if origin is None:
+            custom.append(item)
+            continue
+        key = "custom:" + item["_library_id"]
+        if origin in _REMOVED_PRESETS:
+            remap[key] = None
+            continue
+        brush = Brush.from_dict(item)
+        if isinstance(brush.name, str) and brush.name and brush.name != origin:
+            meta["renames"].setdefault(origin, brush.name)
+        if isinstance(brush.group, str) and brush.group not in ("", USER_GROUP, FAVORITE_GROUP):
+            meta["moves"].setdefault(origin, brush.group)
+        current = edits.setdefault(origin, {})
+        for field in Brush.FIELDS:
+            if field not in ("name", "group") and field in item:
+                current.setdefault(field, getattr(brush, field))
+        remap[key] = "builtin:" + origin
+    return custom, remap
+
+
 def load_library():
     """返回 (presets, meta)，含分类、改名、移动、MRU、当前笔和浏览状态。
 
@@ -567,7 +627,18 @@ def load_library():
             "migrated": dict(data.get("migrated") or {})}
     edits = dict(data.get("edits") or {})
     presets = []
-    for b in DEFAULTS:
+    legacy_users = []
+    custom, remap = _promote_previous_presets(data.get("brushes") or [], meta, edits)
+    favorites = set(v for v in meta["favorites"] if isinstance(v, str))
+    retired = (b for name, b in BUILTIN.items()
+               if name not in _CURATED and name not in _REMOVED_PRESETS)
+    for b in (*DEFAULTS, *retired):
+        key = "builtin:" + b.name
+        keep_as_custom = b.name not in _CURATED
+        if keep_as_custom and not (b.name in edits or b.name in meta["renames"]
+                                   or b.name in meta["moves"]
+                                   or (key in favorites and b.name not in _OLD_FAVORITES)):
+            continue
         c = b.copy()
         c.name = meta["renames"].get(b.name, b.name)
         c.group = meta["moves"].get(b.name, b.group)
@@ -577,10 +648,23 @@ def load_library():
                 if field == "kind" and getattr(c, "kind", None) == "rainbow":
                     continue      # 同上：彩虹笔不允许被改成别的笔型
                 setattr(c, field, value)
-        presets.append(c)
+        if keep_as_custom:
+            c.group = meta["moves"].get(b.name, USER_GROUP)
+            item = c.as_dict()
+            item["_library_id"] = str(uuid.uuid5(_LIBRARY_NAMESPACE, "legacy:" + b.name))
+            legacy_users.append(item)
+            remap[key] = "custom:" + item["_library_id"]
+        else:
+            presets.append(c)
+    for key in ("renames", "moves"):
+        meta[key] = {name: value for name, value in meta[key].items() if name in _CURATED}
+    for key in ("recent", "favorites"):
+        meta[key] = [remap.get(value, value) for value in meta[key] if isinstance(value, str)]
+    if isinstance(meta["current_key"], str):
+        meta["current_key"] = remap.get(meta["current_key"], meta["current_key"])
     names = {b.name for b in presets}
     ids = set()
-    for item in data.get("brushes", []) or []:
+    for item in custom + legacy_users:
         try:
             b = Brush.from_dict(item)
             if not isinstance(b.name, str) or not b.name:
@@ -630,6 +714,14 @@ def load_library():
     meta["groups"] = [g for g in meta["groups"] if g in used_groups]
     if not isinstance(meta["current_key"], str) or meta["current_key"] not in {brush_key(b) for b in presets}:
         meta["current_key"] = None
+    if (meta["browse"].get("category") == USER_GROUP
+            and any(key.startswith("custom:") for key in remap)
+            and USER_GROUP not in used_groups):
+        meta["browse"] = {"category": BUILTIN_GROUP, "search": ""}
+    if not meta["migrated"].get("compact_catalog"):
+        if meta["browse"].get("category") is None and not meta["browse"].get("search"):
+            meta["browse"]["category"] = BUILTIN_GROUP
+        meta["migrated"]["compact_catalog"] = 1
     if error is not None:
         meta["_load_error"] = error
         meta["_load_error_path"] = path
@@ -737,7 +829,7 @@ def builtin_origin(brush: Brush):
 def all_groups(presets, meta=None) -> list:
     """有笔的真实分类；空分类（如历史遗留「11」）不显示。"""
     custom = list((meta or {}).get("groups") or [])
-    virtual = {FAVORITE_GROUP, RECENT_GROUP, USER_GROUP}
+    virtual = {FAVORITE_GROUP, RECENT_GROUP, BUILTIN_GROUP, USER_GROUP}
     used = {b.group for b in presets if b.group not in virtual}
     order = [g for g in GROUPS if g != USER_GROUP and g in used]
     for g in custom:

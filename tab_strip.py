@@ -15,7 +15,7 @@ from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QMenu, QWidget
 
-from theme import C
+from theme import C, bind_style
 
 
 class _TabGhost(QWidget):
@@ -91,7 +91,7 @@ class DocStrip(QWidget):
         self.drop_hint = False          # 别的窗口靠过来时：这一条画个框，表示能合并
         self.thumb_provider = None      # 主窗口塞进来：index -> QPixmap 缩略图
         self.setMouseTracking(True)
-        self.setStyleSheet(f"background: {C.TAB_STRIP};")
+        bind_style(self, lambda: (f"background: {C.TAB_STRIP};"))
 
     def set_tabs(self, items, active: int):
         self.tabs = items
@@ -260,7 +260,7 @@ class DocStrip(QWidget):
             self.unsetCursor()
         if dragging and idx is not None and e.button() == Qt.LeftButton:
             gpos = e.globalPosition().toPoint()
-            inside = self.rect().contains(e.position().toPoint())
+            inside = self.rect().contains(self.mapFromGlobal(gpos))
             self.tabDragEnded.emit(idx, gpos, inside)
 
     def leaveEvent(self, e):

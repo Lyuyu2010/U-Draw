@@ -298,6 +298,17 @@ def _draw(p: QPainter, name: str):
         p.drawLine(QPointF(15.8, 5.2), QPointF(15.8, 7.8))
         p.drawLine(QPointF(7.4, 16.2), QPointF(12.6, 16.2))
 
+    elif name == "folder":
+        p.setBrush(Qt.NoBrush)
+        folder = QPainterPath(QPointF(2.5, 6.5))
+        folder.lineTo(7.3, 6.5)
+        folder.lineTo(9.1, 8.4)
+        folder.lineTo(17.5, 8.4)
+        folder.lineTo(17.5, 16.4)
+        folder.lineTo(2.5, 16.4)
+        folder.closeSubpath()
+        p.drawPath(folder)
+
     elif name == "group":
         # 文件夹 + 右下角加号：把选中图层装进新组
         folder = QPainterPath(QPointF(2.6, 7.0))

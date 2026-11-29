@@ -15,7 +15,7 @@ import brushes
 from core import Document, Stroke
 
 ok = True
-NAMED = {b.name: b for b in brushes.DEFAULTS}
+NAMED = brushes.BUILTIN
 
 
 def check(name, cond, extra=""):

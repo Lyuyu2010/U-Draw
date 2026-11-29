@@ -7,19 +7,22 @@ import time
 
 from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSizeF,
                             Qt, QTimer, Signal)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QImage, QImageReader,
+from PySide6.QtGui import (QBrush, QColor, QCursor, QImage, QImageReader, QInputDevice,
                            QKeyEvent, QPainter, QPainterPath, QPen, QPixmap,
                            QPolygonF, QRegion, QTextCursor, QTransform)
 from PySide6.QtWidgets import QApplication, QWidget
 
-from core import (Brush, Document, GroupEdit, MoveOp, PixelEdit, SPRAY_KINDS,
-                  SmudgeStroke, Stroke, TextEdit, TextItem, TransformOp,
-                  flood_fill, new_symmetry, symmetry_targets)
+from core import (Brush, Document, GroupEdit, MoveOp, PixelEdit, PixelStroke, SPRAY_KINDS,
+                  ReducedComposite, SmudgeStroke, Stroke, TextEdit, TextItem, TransformOp,
+                  flood_fill, image_has_content, new_symmetry, pixel_line,
+                  pixel_selection_path, pixel_stamp_rect, symmetry_targets)
+from project_format import PROJECT_SUFFIXES
 import text_tool
 import fonts as fontlib
 from theme import C
 
-MIN_ZOOM, MAX_ZOOM = 0.02, 32.0
+MIN_ZOOM, MAX_ZOOM = 0.005, 32.0
+HIRES_EDGE, HIRES_MAX_ZOOM, PIXEL_MAX_ZOOM = 3840, 64.0, 128.0
 # 放大到这个倍率以上才切成「像素清晰」（不平滑）。见 paintEvent 里的说明。
 SMOOTH_ZOOM_LIMIT = 4.0
 
@@ -54,11 +57,11 @@ CHECKER = None
 
 class Canvas(QWidget):
     zoomChanged = Signal(float)
+    viewRotated = Signal(float)
     pressureChanged = Signal(float)
     cursorMoved = Signal(QPointF)
     docChanged = Signal()
     historyChanged = Signal()
-    selectionMade = Signal()      # 新选区刚画好：主窗口据此记住「选区是从哪层来的」
     selectionChanged = Signal()   # 选区有任何变化（新建 / 取消 / 撤销）
     colorPicked = Signal(QColor)
     brushSizeChanged = Signal(float)
@@ -73,22 +76,31 @@ class Canvas(QWidget):
     filesDropped = Signal(list, QPointF)  # 从外面拖进来的图片（路径列表, 落点文档坐标）
     textEditing = Signal(int)           # 开始编辑第 N 段文字（选项栏要跟着刷新）
 
-    def __init__(self, doc: Document, parent=None):
+    def __init__(self, doc: Document, parent=None, *, use_gpu=False):
         super().__init__(parent)
+        self._gpu_view = None
         global CHECKER
         if CHECKER is None:
             CHECKER = _checker()
         self.doc = doc
+        self._reduced_onion = ReducedComposite()
+        self._onion_source_key = None
         self.zoom = 1.0
         self.ox = 0.0
         self.oy = 0.0
+        self._angle = 0.0
+        self._cos, self._sin = 1.0, 0.0
+        self.wheel_pan = False
+        self.rotation_step = 15
         self.tool = "brush"
         self.brush = Brush()
+        self.pixel_brush = Brush(size=1, pressure_size=False)
+        self.pixel_eraser = Brush(size=1, pressure_size=False)
         # 橡皮 / 涂抹各有自己的一套笔尖参数（大小、硬度、不透明度、流量…）。
         # 以前三把工具共用一个 Brush，换橡皮就把画笔的大小也改了；
         # 这里分开存，切回画笔时原来的大小还在（和 PS 一样）。
-        self.eraser_brush = Brush(kind="round", size=40, hardness=0.9,
-                                  opacity=1.0, flow=1.0, spacing=0.05,
+        self.eraser_brush = Brush(name="橡皮", kind="round", size=40, hardness=1.0,
+                                  opacity=1.0, flow=1.0, spacing=0.05, build_up=True,
                                   min_size=0.5, pressure_size=True)
         self.smudge_brush = Brush(kind="round", size=100, hardness=0.8,
                                   opacity=1.0, flow=1.0, spacing=0.06,
@@ -101,7 +113,6 @@ class Canvas(QWidget):
         # 浮动副本：复制出来的那一份还没落地时挂在这里
         self._float = None
         self._float_drag = None
-        self._float_sel = None       # 浮动开始时的那份选区（跟着内容一起平移）
         # 主窗口挂上来的钩子：滤镜预览期间拦住「想干别的」的操作
         self.filter_guard = None     # 返回 False = 吞掉这次操作
         self.filter_key = None       # 返回 True = 这次按键已被滤镜处理
@@ -109,6 +120,7 @@ class Canvas(QWidget):
         self._pan_from = QPointF()
         self._pan_origin = (0.0, 0.0)
         self._space = False
+        self.temporary_eyedropper = False
         self._mouse = QPointF(-100, -100)
         self._inside = False
         self._pressure = 1.0
@@ -132,6 +144,8 @@ class Canvas(QWidget):
         self._shape_start = None
         self._shape_end = None
         self._shape_before = None
+        self._pixel_shape_preview = None
+        self.pixel_shape_width = 1
         self.shape_fill = False
         self.shape_width = 8.0
         self._tf = None
@@ -142,6 +156,7 @@ class Canvas(QWidget):
 
         self._sel_start = None
         self._sel_path = None
+        self._pixel_sel_preview = None
         self._sel_mode = "new"
         self._sel_points = []
 
@@ -163,7 +178,7 @@ class Canvas(QWidget):
         self._text = None                 # text_tool.TextOverlay
         self._edit_index = None           # 正在改的是第几段文字（None = 新建）
         self._text_move = None            # [TextItem, 起点, 原 x, 原 y]
-        self._prev_cursor = QRect()       # 上一次画笔光标圈的位置（局部刷新时要擦）
+        self._prev_cursor = QRegion()       # 上一次画笔光标圈的位置（局部刷新时要擦）
         self._range_preview_until = 0.0   # 调范围时在画布上临时显示光圈
         self._range_preview_pos = QPointF(-100, -100)
         self._text_edit = None            # 拖动文字时的撤销记录
@@ -199,15 +214,69 @@ class Canvas(QWidget):
         # 放大时是否平滑插值。默认关：100% 以上每个文档像素就是屏幕上的一块方块，
         # 硬笔描线的边缘才是它真正的样子（视图菜单里可以打开）。
         self.smooth_zoom = False
+        if use_gpu:
+            self._initialize_gpu()
+
+    def _initialize_gpu(self):
+        try:
+            from gpu_view import GLViewport, hardware_renderer
+            renderer = hardware_renderer()
+            if renderer:
+                self._gpu_view = GLViewport(self, renderer)
+                self._gpu_view.setGeometry(self.rect())
+                self._gpu_view.lower()
+        except (ImportError, RuntimeError):
+            self._gpu_view = None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._gpu_view is not None:
+            QTimer.singleShot(0, self._check_gpu)
+
+    def _check_gpu(self):
+        view = self._gpu_view
+        if view is not None and self.isVisible() and not view.isValid():
+            self._disable_gpu()
+
+    def _disable_gpu(self):
+        view, self._gpu_view = self._gpu_view, None
+        if view is not None:
+            view.clear_document()
+            view.hide()
+            view.deleteLater()
+            self.update()
+
+    def update(self, *args):
+        view = getattr(self, "_gpu_view", None)
+        if view is not None and view.isValid():
+            view.update(*args)
+        else:
+            super().update(*args)
+
+    def rendering_backend(self):
+        view = self._gpu_view
+        return ("OpenGL", view.renderer) if view is not None and view.isValid() else ("CPU", "")
 
     # ------------------------------------------------------------ 状态
     def set_document(self, doc: Document, fit: bool = True):
+        self.commit_float()
+        self.commit_transform()
         self.commit_text()               # 换文档前先把正在写的字落到旧文档上
+        if self.doc is not doc:
+            self.doc.reduced_composite.clear()
+            self._reduced_onion.clear()
+            if self._gpu_view is not None:
+                self._gpu_view.clear_document()
         self.doc = doc
         self._stroke = None
         self._smudge = None
         self._tf = None
+        self._shape_start = self._shape_end = self._shape_before = None
+        self._pixel_shape_preview = None
+        self._sel_start = self._sel_path = self._pixel_sel_preview = None
+        self._sel_points.clear()
         self._edit_index = None
+        self.sync_selection_ants()
         # 对称轴心跟着画布走：换文档时回到新画布的中心，不然轴心会飘到画布外
         self.symmetry["cx"] = doc.w / 2.0
         self.symmetry["cy"] = doc.h / 2.0
@@ -268,7 +337,7 @@ class Canvas(QWidget):
     def begin_edit_text(self, index: int):
         """从图层面板点进来：选中某段文字，直接开始改。"""
         doc = self.doc
-        if not (0 <= index < len(doc.texts)):
+        if doc.pixel_art or not (0 <= index < len(doc.texts)):
             return
         self.commit_text()
         it = doc.texts[index]
@@ -368,19 +437,28 @@ class Canvas(QWidget):
         if f is None:
             return
         img = f["img"]
-        sp = self.doc_to_screen(f["pos"])
-        w = img.width() * self.zoom
-        h = img.height() * self.zoom
-        p.setRenderHint(QPainter.SmoothPixmapTransform,
-                        self.zoom < SMOOTH_ZOOM_LIMIT or self.smooth_zoom)
-        p.drawImage(QRectF(sp.x(), sp.y(), w, h), img)
-        # 虚线框：提示「这块还在浮动、没落地」
-        p.setRenderHint(QPainter.Antialiasing, False)
+        box = self.float_rect()
+        rect = box.toAlignedRect().adjusted(-2, -2, 2, 2)
+        visible = self._visible_doc_rect(QRectF(self.rect()))
+        rect = rect.intersected(visible.toAlignedRect()).intersected(self.doc.snap())
+        p.save()
+        p.setTransform(self.view_transform())
+        if f["layer"] in self.doc.layers and not rect.isEmpty():
+            focus = None
+            if self.doc.onion and len(self.doc.layers) > 1:
+                focus = set(self.layer_selection)
+                focus.add(self.doc.active)
+            patch = self.doc.floating_preview(rect, f["layer"], img, f["pos"], focus)
+            p.fillRect(rect, self._checker_brush())
+            p.drawImage(rect.topLeft(), patch)
+        # 虚线框表示副本仍在浮动。
+        p.setRenderHint(QPainter.Antialiasing, self._angle != 0)
         pen = QPen(QColor(C.ACCENT), 1, Qt.DashLine)
         pen.setCosmetic(True)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
-        p.drawRect(QRectF(sp.x(), sp.y(), w, h))
+        p.drawRect(box)
+        p.restore()
 
     def float_rect(self) -> QRectF:
         f = self._float
@@ -390,72 +468,66 @@ class Canvas(QWidget):
         return QRectF(f["pos"], QSizeF(img.width(), img.height()))
 
     def begin_float(self, img: QImage, pos: QPointF, layer) -> bool:
-        """挂一块「浮动副本」：画在最上层、可以拖，落地时才写进图层。
-
-        复制（Ctrl+C）靠它实现「在原图层上复制一份，直接拖走」——
-        不新建图层、不动原内容，撤销也只有一步。
-        """
+        """在当前图层上建立一份可拖动的预览，确认后才写入像素。"""
         if img is None or img.isNull() or layer is None:
             return False
-        self.set_tool("move")            # 先切工具（顺带把上一块浮动落地）
-        self._float = {"img": img, "pos": QPointF(pos), "layer": layer,
-                       "origin": QPointF(pos)}
-        # 选区要跟着内容一起走（PS 就是这样）。不跟着走的话，拖完蚂蚁线还留在
-        # 原地，看着就像「只复制了选区框、内容没动」。
-        self._float_sel = (QPainterPath(self.doc.selection)
-                           if self.doc.has_selection() else None)
+        if self.tool != "move":
+            self.set_tool("move")
+        else:
+            self.commit_float()
+        pos = QPointF(pos)
+        if self.doc.pixel_art:
+            pos = QPointF(pos.toPoint())
+        self._float = {"img": img, "pos": pos, "layer": layer,
+                       "origin": QPointF(pos), "selection": self.doc.selection_state()}
         self._float_drag = None
         self.update()
+        self.historyChanged.emit()
         return True
 
     def commit_float(self):
-        """浮动副本落地：写进图层，记一条可撤销的 PixelEdit。"""
+        """把副本的落点和选区变化一起写入历史。"""
         f = self._float
         if f is None:
             return None
         self._float = None
         self._float_drag = None
-        self._float_sel = None       # 浮动开始时的那份选区（跟着内容一起平移）
-        # 主窗口挂上来的钩子：滤镜预览期间拦住「想干别的」的操作
-        self.filter_guard = None     # 返回 False = 吞掉这次操作
-        self.filter_key = None       # 返回 True = 这次按键已被滤镜处理
-        self._float_sel = None
         layer = f["layer"]
-        img = f["img"]
-        r = QRectF(f["pos"], QSizeF(img.width(), img.height())).toAlignedRect()
-        r = r.intersected(QRect(0, 0, layer.image.width(), layer.image.height()))
-        self.update()
-        if r.isEmpty():
+        r = QRectF(f["pos"], QSizeF(f["img"].width(), f["img"].height())).toAlignedRect()
+        r = r.intersected(self.doc.snap())
+        if r.isEmpty() or layer not in self.doc.layers or self.doc.is_locked(layer):
+            self.doc.restore_selection(f["selection"])
+            self.sync_selection_ants()
+            self.historyChanged.emit()
             return None
         before = layer.image.copy(r)
         p = QPainter(layer.image)
-        p.drawImage(f["pos"], img)
+        p.drawImage(f["pos"], f["img"])
         p.end()
+        after = layer.image.copy(r)
+        state_after = self.doc.selection_state()
+        selection_change = (f["selection"], state_after) if state_after != f["selection"] else None
+        self.sync_selection_ants()
+        if before == after and selection_change is None:
+            self.historyChanged.emit()
+            return None
         layer.touch()
         layer.has_content = True
-        after = layer.image.copy(r)
         self.doc.recompose(r)
-        edit = PixelEdit(layer, r, before, after)
+        edit = PixelEdit(layer, r, before, after, selection_change=selection_change)
         self.doc.push(edit)
         self.historyChanged.emit()
         self.docChanged.emit()
-        self.update()
         return edit
 
     def cancel_float(self):
-        """放弃这次复制（什么都没写进图层，所以不需要还原像素）。"""
         if self._float is None:
             return
-        if self._float_sel is not None:
-            self.doc.selection = QPainterPath(self._float_sel)
-        self._float_sel = None
+        self.doc.restore_selection(self._float["selection"])
         self._float = None
         self._float_drag = None
-        self._float_sel = None       # 浮动开始时的那份选区（跟着内容一起平移）
-        # 主窗口挂上来的钩子：滤镜预览期间拦住「想干别的」的操作
-        self.filter_guard = None     # 返回 False = 吞掉这次操作
-        self.filter_key = None       # 返回 True = 这次按键已被滤镜处理
-        self.update()
+        self.sync_selection_ants()
+        self.historyChanged.emit()
 
     def has_float(self) -> bool:
         return self._float is not None
@@ -466,10 +538,10 @@ class Canvas(QWidget):
             self.commit_transform()      # 切工具时先把变换落地
         if tool != "text":
             self.commit_text()           # 切走文字工具 = 落字
-        self.tool = tool
+        self.tool = "brush" if self.doc.pixel_art and tool in ("smudge", "text") else tool
         self._sym_hot = False
         self._sym_drag = False
-        self._prev_cursor = QRect()      # 换工具 = 换笔径，旧光标圈整块作废
+        self._prev_cursor = QRegion()      # 换工具 = 换笔径，旧光标圈整块作废
         self._cursor_shape = None
         self._sync_cursor()
         if self.doc.has_selection() and tool not in ("marquee", "ellipse", "lasso"):
@@ -480,41 +552,98 @@ class Canvas(QWidget):
         self.update()
 
     # ------------------------------------------------------------ 坐标
+    def uses_pixel_pen(self):
+        return self.doc.pixel_art and self.tool in ("brush", "eraser")
+
     def active_brush(self):
         """当前工具用的那支「笔」：画笔 / 橡皮 / 涂抹各自独立。"""
+        if self.uses_pixel_pen():
+            return self.pixel_eraser if self.tool == "eraser" else self.pixel_brush
         if self.tool == "eraser":
             return self.eraser_brush
         if self.tool == "smudge":
             return self.smudge_brush
         return self.brush
 
+    @property
+    def view_angle(self):
+        return self._angle
+
+    def _set_view_angle(self, angle: float):
+        self._angle = (angle + 180.0) % 360.0 - 180.0
+        rad = math.radians(self._angle)
+        self._cos, self._sin = math.cos(rad), math.sin(rad)
+
+    def view_transform(self) -> QTransform:
+        a, b = self._cos * self.zoom, self._sin * self.zoom
+        return QTransform(a, b, -b, a, self.ox, self.oy)
+
     def doc_to_screen(self, p: QPointF) -> QPointF:
-        return QPointF(p.x() * self.zoom + self.ox, p.y() * self.zoom + self.oy)
+        x, y = p.x(), p.y()
+        return QPointF((self._cos * x - self._sin * y) * self.zoom + self.ox,
+                       (self._sin * x + self._cos * y) * self.zoom + self.oy)
 
     def screen_to_doc(self, p: QPointF) -> QPointF:
-        return QPointF((p.x() - self.ox) / self.zoom, (p.y() - self.oy) / self.zoom)
+        x, y = p.x() - self.ox, p.y() - self.oy
+        return QPointF((self._cos * x + self._sin * y) / self.zoom,
+                       (-self._sin * x + self._cos * y) / self.zoom)
+
+    def _visible_doc_rect(self, screen: QRectF) -> QRectF:
+        inverse, _ = self.view_transform().inverted()
+        return inverse.mapRect(screen)
 
     def doc_rect(self) -> QRectF:
-        return QRectF(self.ox, self.oy, self.doc.w * self.zoom, self.doc.h * self.zoom)
+        return self.view_transform().mapRect(QRectF(self.doc.snap()))
+
+    def view_center(self) -> QPointF:
+        return QPointF(self.width() / 2.0, self.height() / 2.0)
+
+    def _align_view_point(self, doc_point: QPointF, screen_point: QPointF):
+        delta = screen_point - self.doc_to_screen(doc_point)
+        self.ox += delta.x()
+        self.oy += delta.y()
 
     def fit(self):
         if not self.width() or not self.height():
             return
         self._auto_fit = True
-        sx = (self.width() - 64) / self.doc.w
-        sy = (self.height() - 64) / self.doc.h
-        self.zoom = max(MIN_ZOOM, min(MAX_ZOOM, min(sx, sy)))
+        w = abs(self._cos) * self.doc.w + abs(self._sin) * self.doc.h
+        h = abs(self._sin) * self.doc.w + abs(self._cos) * self.doc.h
+        sx = (self.width() - 64) / w
+        sy = (self.height() - 64) / h
+        zoom = min(sx, sy)
+        if self.doc.pixel_art and zoom >= 1:
+            zoom = math.floor(zoom)
+        self.zoom = self._bounded_zoom(zoom)
         self.center()
         self.zoomChanged.emit(self.zoom)
         self._text_follow()
         self.update()
 
     def center(self):
-        self.ox = (self.width() - self.doc.w * self.zoom) / 2.0
-        self.oy = (self.height() - self.doc.h * self.zoom) / 2.0
+        self._align_view_point(QPointF(self.doc.w / 2.0, self.doc.h / 2.0),
+                               self.view_center())
+
+    def view_state(self):
+        return self.zoom, self.view_angle, self.screen_to_doc(self.view_center()), self._auto_fit
+
+    def restore_view(self, state):
+        if state is None:
+            self._set_view_angle(0.0)
+            self.fit()
+        else:
+            self.zoom, angle, center, self._auto_fit = state
+            self._set_view_angle(angle)
+            self._align_view_point(center, self.view_center())
+            self.zoomChanged.emit(self.zoom)
+            self._text_follow()
+            self.update()
+        self.viewRotated.emit(self.view_angle)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if self._gpu_view is not None:
+            self._gpu_view.setGeometry(self.rect())
         # 启动那一瞬间控件宽度还不是最终值（右侧面板的宽度要等布局算完），
         # 之前只在 timer 里 fit 一次，于是画布会偏在左边。
         # 只要还处在「适应窗口」状态，就跟着窗口尺寸重新算一次。
@@ -523,18 +652,57 @@ class Canvas(QWidget):
         else:
             self.update()
 
+    def _bounded_zoom(self, zoom):
+        limit = MAX_ZOOM
+        if self.doc.pixel_art:
+            limit = PIXEL_MAX_ZOOM
+        elif self._high_resolution():
+            limit = HIRES_MAX_ZOOM
+        return max(MIN_ZOOM, min(limit, zoom))
+
+    def _high_resolution(self):
+        return max(self.doc.w, self.doc.h) >= HIRES_EDGE
+
+    def _smooth_view(self):
+        limit = SMOOTH_ZOOM_LIMIT * (2 if self._high_resolution() else 1)
+        return not self.doc.pixel_art and (self.smooth_zoom or self.zoom < limit)
+
     def set_zoom(self, zoom: float, anchor: QPointF = None):
-        zoom = max(MIN_ZOOM, min(MAX_ZOOM, zoom))
+        zoom = self._bounded_zoom(zoom)
         if abs(zoom - self.zoom) < 1e-9:
             return
         self._auto_fit = False
-        anchor = QPointF(self.width() / 2, self.height() / 2) if anchor is None else anchor
+        anchor = self.view_center() if anchor is None else anchor
         before = self.screen_to_doc(anchor)
         self.zoom = zoom
-        after = self.doc_to_screen(before)
-        self.ox += anchor.x() - after.x()
-        self.oy += anchor.y() - after.y()
+        self._align_view_point(before, anchor)
         self.zoomChanged.emit(self.zoom)
+        self._text_follow()
+        self.update()
+
+    def set_view_angle(self, angle: float, anchor: QPointF = None):
+        if abs((angle - self._angle + 180.0) % 360.0 - 180.0) < 1e-9:
+            return
+        anchor = self.view_center() if anchor is None else anchor
+        before = self.screen_to_doc(anchor)
+        self._set_view_angle(angle)
+        self._auto_fit = False
+        self._align_view_point(before, anchor)
+        self.viewRotated.emit(self.view_angle)
+        self._text_follow()
+        if self._tf is not None:
+            self._tf_apply_cursor(self._mouse)
+        self.update()
+
+    def rotate_view(self, steps):
+        self.set_view_angle(self.view_angle + self.rotation_step * steps)
+
+    def pan_view(self, delta: QPointF):
+        if delta.isNull():
+            return
+        self._auto_fit = False
+        self.ox += delta.x()
+        self.oy += delta.y()
         self._text_follow()
         self.update()
 
@@ -553,77 +721,121 @@ class Canvas(QWidget):
         return None
 
     # ------------------------------------------------------------ 绘制
+    def _checker_brush(self):
+        brush = QBrush(CHECKER)
+        brush.setTransform(QTransform().scale(1.0 / self.zoom, 1.0 / self.zoom))
+        return brush
+
     def paintEvent(self, ev):
+        if self._gpu_view is not None and self._gpu_view.isValid():
+            return
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(C.CANVAS))
-        dr = self.doc_rect()
+        try:
+            self._paint_scene(p, ev.rect())
+        finally:
+            p.end()
 
-        # 画布投影
-        p.fillRect(dr.translated(0, 4).adjusted(-2, 0, 2, 6), QColor(0, 0, 0, 60))
+    def _paint_scene(self, p, damage, gpu=None):
+        p.fillRect(damage, QColor(C.CANVAS))
+        paper = QRectF(self.doc.snap())
+        view = self.view_transform()
+        pad = 1.0 / self.zoom
 
-        # 透明棋盘
+        # 投影向屏幕下方偏移，始终贴着旋转后的画布。
+        shadow = QPainterPath()
+        shadow.addRect(paper.adjusted(-2 * pad, 0, 2 * pad, 6 * pad))
+        p.setRenderHint(QPainter.Antialiasing, self._angle != 0)
+        p.fillPath(view.map(shadow).translated(0, 4), QColor(0, 0, 0, 60))
+
         p.save()
-        p.setClipRect(dr)
-        p.fillRect(dr, QBrush(CHECKER))
+        p.setTransform(view)
+        p.fillRect(paper, self._checker_brush())
+        p.setRenderHint(QPainter.SmoothPixmapTransform,
+                        self._smooth_view())
+        visible = self._visible_doc_rect(QRectF(damage))
+        self._draw_composite(p, visible, paper, gpu)
         p.restore()
 
-        # 画面合成：默认在 400% 以下平滑插值，再往上才「像素清晰」。
-        #
-        # 以前阈值是 200%：一到 266% 这种常用放大倍率，每个文档像素就变成
-        # 2.66px 的硬方块，6px 的硬笔描边看着全是阶梯（用户反馈的「边缘锯齿」）。
-        # 实测同一笔在 266% 下：不平滑 = 硬阶梯，平滑 = 连续边缘 —— 锯齿是
-        # **显示路径**造成的，不是笔刷没做抗锯齿（笔刷本身有 1px 羽化）。
-        # Photoshop 也是到 500% 左右才显像素块，这里取 400% 折中：
-        # 看清像素结构够用，日常画线又不会被放大成楼梯。
-        # 想一直平滑：视图 → 放大时平滑显示。
-        p.setRenderHint(QPainter.SmoothPixmapTransform,
-                        self.zoom < SMOOTH_ZOOM_LIMIT or self.smooth_zoom)
-        # 只画屏幕可见的那一块源图：大画布 / 放大时不再把整张合成图缩放一遍，
-        # 喷点笔这类需要每帧重绘的笔触才不会因为画布大而掉帧。
-        visible = dr.intersected(QRectF(self.rect()))
-        if not visible.isEmpty():
-            sx = (visible.left() - self.ox) / self.zoom
-            sy = (visible.top() - self.oy) / self.zoom
-            sw = visible.width() / self.zoom
-            sh = visible.height() / self.zoom
-            # 洋葱皮开着就换成「视图图」（当前层正常、其余压暗）；
-            # 合成图 composite 本身不动，导出 / PSD 完全不受影响。
-            src = self.doc.composite
-            if getattr(self.doc, "onion", False) and len(self.doc.layers) > 1:
-                # 多选图层时，选中的那几层也保持正常显示
-                keep = set(getattr(self, "layer_selection", None) or ())
-                keep.add(self.doc.active)
-                src = self.doc.view_image(self.doc.active, self.doc.onion_dim, keep=keep)
-            p.drawImage(visible, src, QRectF(sx, sy, sw, sh))
-        # 文字对象允许放到画布外：合成图只有画布大小，外面的部分在这里补画。
         self._draw_texts_outside(p)
-        # 浮动副本画在最上层，跟着鼠标走
+        p.setRenderHint(QPainter.SmoothPixmapTransform,
+                        self._smooth_view())
         self._draw_float(p)
+        if self.doc.pixel_art:
+            self._draw_pixel_shape_preview(p)
+            if self.zoom >= 8.0:
+                self._draw_pixel_grid(p, visible)
 
-        # 边线
-        p.setRenderHint(QPainter.Antialiasing, False)
-        p.setPen(QPen(QColor(0, 0, 0, 200), 1))
+        p.save()
+        p.setTransform(view)
+        pen = QPen(QColor(0, 0, 0, 200), 1)
+        pen.setCosmetic(True)
+        p.setPen(pen)
         p.setBrush(Qt.NoBrush)
-        p.drawRect(dr.adjusted(-0.5, -0.5, 0.5, 0.5))
-
-        # 正拖着图片过来：画布亮一圈，松手就放到这里
+        p.drawRect(paper.adjusted(-0.5 * pad, -0.5 * pad, 0.5 * pad, 0.5 * pad))
         if self._drop_hot:
-            pen = QPen(QColor(C.ACCENT), 2)
-            pen.setStyle(Qt.DashLine)
+            pen = QPen(QColor(C.ACCENT), 2, Qt.DashLine)
+            pen.setCosmetic(True)
             p.setPen(pen)
-            p.setBrush(Qt.NoBrush)
-            p.drawRect(dr.adjusted(-2.5, -2.5, 2.5, 2.5))
+            p.drawRect(paper.adjusted(-2.5 * pad, -2.5 * pad, 2.5 * pad, 2.5 * pad))
+        p.restore()
 
         # 自由变换框
         self._draw_transform(p)
         # 对称参考线
         self._draw_symmetry(p)
         # 形状预览
-        self._draw_shape_preview(p)
+        if not self.doc.pixel_art:
+            self._draw_shape_preview(p)
         # 选区蚂蚁线
         self._draw_selection(p)
         self._draw_cursor(p)
-        p.end()
+
+    def _draw_composite(self, p, visible, paper, gpu=None):
+        scale = self.zoom * self.devicePixelRatioF()
+        factor = 1 << int(math.log2(1 / scale)) if not self.doc.pixel_art and scale <= 0.5 else 1
+        pad = 2 * factor
+        source = visible.toAlignedRect().adjusted(-pad, -pad, pad, pad).intersected(self.doc.snap())
+        if source.isEmpty():
+            return
+        src = self.doc.composite
+        cache = self.doc.reduced_composite
+        if self.doc.onion and len(self.doc.layers) > 1:
+            keep = set(self.layer_selection)
+            keep.add(self.doc.active)
+            src = self.doc.view_image(self.doc.active, self.doc.onion_dim, keep=keep)
+            if factor > 1:
+                cache = self._reduced_onion
+                key = src.cacheKey()
+                if key != self._onion_source_key:
+                    cache.clear()
+                    self._onion_source_key = key
+        if factor > 1:
+            image, bounds = cache.image(src, source, factor)
+            if not image.isNull():
+                p.setClipRect(paper, Qt.IntersectClip)
+                p.drawImage(QRectF(bounds), image, QRectF(image.rect()))
+                return
+        if gpu is not None:
+            gpu.draw_source(p, src, source, self.doc)
+        else:
+            p.drawImage(source, src, source)
+
+    def _draw_pixel_grid(self, p, visible):
+        rect = visible.toAlignedRect().intersected(self.doc.snap())
+        if rect.isEmpty():
+            return
+        p.save()
+        p.setTransform(self.view_transform())
+        p.setClipRect(QRectF(self.doc.snap()))
+        p.setRenderHint(QPainter.Antialiasing, self.view_angle != 0)
+        pen = QPen(QColor(95, 108, 128, 95), 1)
+        pen.setCosmetic(True)
+        p.setPen(pen)
+        for x in range(rect.left(), rect.right() + 2):
+            p.drawLine(x, rect.top(), x, rect.bottom() + 1)
+        for y in range(rect.top(), rect.bottom() + 2):
+            p.drawLine(rect.left(), y, rect.right() + 1, y)
+        p.restore()
 
     def _draw_transform(self, p: QPainter):
         if self._tf is None:
@@ -638,16 +850,19 @@ class Canvas(QWidget):
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         p.drawPolygon(QPolygonF(corners))
+        center, w, h = tf.geometry()
+        size = min(w, h) * self.zoom
+        handle = max(3, min(8, size * 0.34)) if self.doc.pixel_art else 8
         for hp in pts:
             sp = self.doc_to_screen(hp)
             p.setPen(QPen(QColor(0, 0, 0, 200), 1))
             p.setBrush(QColor(255, 255, 255))
-            p.drawRect(QRectF(sp.x() - 4, sp.y() - 4, 8, 8))
-        # 中心十字
-        c = self.doc_to_screen(tf.center)
-        p.setPen(QPen(QColor(C.ACCENT), 1.0))
-        p.drawLine(QPointF(c.x() - 5, c.y()), QPointF(c.x() + 5, c.y()))
-        p.drawLine(QPointF(c.x(), c.y() - 5), QPointF(c.x(), c.y() + 5))
+            p.drawRect(QRectF(sp.x() - handle / 2, sp.y() - handle / 2, handle, handle))
+        if size >= 14 or not self.doc.pixel_art:
+            c = self.doc_to_screen(center)
+            p.setPen(QPen(QColor(C.ACCENT), 1.0))
+            p.drawLine(QPointF(c.x() - 5, c.y()), QPointF(c.x() + 5, c.y()))
+            p.drawLine(QPointF(c.x(), c.y() - 5), QPointF(c.x(), c.y() + 5))
         p.restore()
 
     def _draw_symmetry(self, p: QPainter):
@@ -659,10 +874,11 @@ class Canvas(QWidget):
         # 只有真的会用到对称的工具才画参考线（以及「点选轴心」时，得看得见轴）
         if self.tool not in ("brush", "eraser", "smudge") and not self.pick_symmetry:
             return
-        dr = self.doc_rect()
-        c = self.doc_to_screen(QPointF(sym["cx"], sym["cy"]))
+        dr = QRectF(self.doc.snap())
+        center = QPointF(sym["cx"], sym["cy"])
         p.save()
         p.setRenderHint(QPainter.Antialiasing, True)
+        p.setTransform(self.view_transform())
         p.setClipRect(dr)
         pen = QPen(QColor(84, 168, 255, 165), 1.0)
         pen.setCosmetic(True)
@@ -670,17 +886,18 @@ class Canvas(QWidget):
         pen.setDashPattern([6, 4])
         p.setPen(pen)
         if mode in ("vertical", "quad"):
-            p.drawLine(QPointF(c.x(), dr.top()), QPointF(c.x(), dr.bottom()))
+            p.drawLine(QPointF(center.x(), dr.top()), QPointF(center.x(), dr.bottom()))
         if mode in ("horizontal", "quad"):
-            p.drawLine(QPointF(dr.left(), c.y()), QPointF(dr.right(), c.y()))
+            p.drawLine(QPointF(dr.left(), center.y()), QPointF(dr.right(), center.y()))
         if mode == "radial":
             n = max(2, min(24, int(sym.get("count", 6))))
             rad = (dr.width() ** 2 + dr.height() ** 2) ** 0.5
             for k in range(n):
                 a = math.pi * k / n
                 dx, dy = math.cos(a) * rad, math.sin(a) * rad
-                p.drawLine(QPointF(c.x() - dx, c.y() - dy),
-                           QPointF(c.x() + dx, c.y() + dy))
+                p.drawLine(center - QPointF(dx, dy), center + QPointF(dx, dy))
+        p.resetTransform()
+        c = self.doc_to_screen(center)
         p.setPen(QPen(QColor(84, 168, 255, 235), 1.5))
         p.setBrush(Qt.NoBrush)
         p.drawLine(QPointF(c.x() - 9, c.y()), QPointF(c.x() + 9, c.y()))
@@ -714,6 +931,22 @@ class Canvas(QWidget):
         c = self.doc_to_screen(QPointF(sym["cx"], sym["cy"]))
         return math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= 11.0
 
+    def set_temporary_eyedropper(self, enabled):
+        self.temporary_eyedropper = enabled
+        self._cursor_shape = self._cursor_key = None
+        if self._tf is not None and not enabled:
+            self._tf_apply_cursor(self._mouse)
+        else:
+            self._sync_cursor()
+        self.update()
+
+    def sample_color(self, pos):
+        point = self.screen_to_doc(pos)
+        color = self.doc.sample(math.floor(point.x()), math.floor(point.y()))
+        if color.alpha() > 0:
+            self.color = QColor(color)
+            self.colorPicked.emit(self.color)
+
     def _tool_cursor(self):
         if self.tool in ("brush", "eraser", "smudge"):
             return Qt.BlankCursor
@@ -732,7 +965,7 @@ class Canvas(QWidget):
         r = self._shape_rect()
         p.save()
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.setTransform(QTransform().translate(self.ox, self.oy).scale(self.zoom, self.zoom))
+        p.setTransform(self.view_transform())
 
         path = QPainterPath()
         if self.tool == "rect":
@@ -792,15 +1025,20 @@ class Canvas(QWidget):
             # 拖动选区内容时，蚂蚁线要跟着内容走（松手后才真正落到 doc.selection）
             ox, oy = getattr(self._move, "off", (0.0, 0.0))
             paths.append(self.doc.selection.translated(ox, oy))
-        elif self.doc.has_selection():
-            paths.append(self.doc.selection)
-        if self._sel_path is not None:
-            paths.append(self._sel_path)
+        elif self._tf is not None and self._tf.sel is not None:
+            paths.append(self._tf.target_selection())
+        elif self.doc.pixel_art and self._sel_path is not None:
+            paths.append(self._pixel_selection_preview())
+        else:
+            if self.doc.has_selection():
+                paths.append(self.doc.selection)
+            if self._sel_path is not None:
+                paths.append(self._sel_path)
         if not paths:
             return
         p.save()
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.setTransform(QTransform().translate(self.ox, self.oy).scale(self.zoom, self.zoom))
+        p.setTransform(self.view_transform())
         for path in paths:
             pen = QPen(QColor(0, 0, 0, 220))
             pen.setWidthF(0)
@@ -826,14 +1064,17 @@ class Canvas(QWidget):
         texts = getattr(self.doc, "texts", None)
         if not texts:
             return
-        dr = self.doc_rect()
-        outside = QRegion(self.rect()).subtracted(QRegion(dr.toAlignedRect()))
-        if outside.isEmpty():
+        paper = QRectF(self.doc.snap())
+        visible = self._visible_doc_rect(QRectF(self.rect()))
+        if paper.contains(visible):
             return
+        outside = QPainterPath()
+        outside.setFillRule(Qt.OddEvenFill)
+        outside.addRect(visible.united(paper).adjusted(-1, -1, 1, 1))
+        outside.addRect(paper)
         p.save()
-        p.setClipRegion(outside)
-        p.translate(self.ox, self.oy)
-        p.scale(self.zoom, self.zoom)
+        p.setTransform(self.view_transform())
+        p.setClipPath(outside)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
         for it in texts:
@@ -858,7 +1099,7 @@ class Canvas(QWidget):
             if not u.isLocalFile():
                 continue
             path = u.toLocalFile()
-            if os.path.splitext(path)[1].lower() in IMAGE_EXTS and os.path.isfile(path):
+            if os.path.splitext(path)[1].lower() in IMAGE_EXTS + PROJECT_SUFFIXES and os.path.isfile(path):
                 out.append(path)
         return out
 
@@ -893,15 +1134,25 @@ class Canvas(QWidget):
         p = self.screen_to_doc(QPointF(e.position()))
         self.filesDropped.emit(paths, p)
 
+    def _pixel_tips(self):
+        pos = self.screen_to_doc(self._mouse)
+        center = QPointF(math.floor(pos.x()) + 0.5, math.floor(pos.y()) + 0.5)
+        size = int(round(self.active_brush().size))
+        return [QRectF(pixel_stamp_rect(QPointF(x, y), size))
+                for x, y, _, _ in symmetry_targets(self.symmetry, center.x(), center.y())]
+
     def _draw_cursor(self, p: QPainter):
         preview = (not self._inside and
                    time.monotonic() < getattr(self, "_range_preview_until", 0.0))
-        if not self._inside and not preview:
+        if self.temporary_eyedropper or (not self._inside and not preview):
             return
         if self.tool not in ("brush", "eraser", "smudge"):
             return
         if self._inside and (self._sym_hot or self._sym_drag):
             return          # 光标在对称轴心上：这时是手形，别再画笔尖圈
+        if self.uses_pixel_pen():
+            self._draw_pixel_cursor(p)
+            return
         b = self.active_brush()
         d = b.diameter(self._pressure if self.tool != "eraser" else 1.0) * self.zoom
         if d < 2:
@@ -940,6 +1191,18 @@ class Canvas(QWidget):
                 p.setPen(QPen(QColor(84, 168, 255, 190), 1.0))
                 p.drawEllipse(r)
 
+    def _draw_pixel_cursor(self, p):
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, self.view_angle != 0)
+        p.setBrush(Qt.NoBrush)
+        view = self.view_transform()
+        for color, width in ((QColor(0, 0, 0, 188), 2.5),
+                             (QColor(255, 255, 255, 235), 1)):
+            p.setPen(QPen(color, width))
+            for tip in self._pixel_tips():
+                p.drawPolygon(view.map(QPolygonF(tip)))
+        p.restore()
+
     def _tick_ants(self):
         self._ants = (self._ants + 1) % 8
         if self.doc.has_selection() or self._sel_path is not None:
@@ -947,15 +1210,19 @@ class Canvas(QWidget):
 
     # ------------------------------------------------------------ 刷新
     def _cursor_rect(self) -> QRect:
-        """笔尖光标圈占的屏幕矩形（画的时候要一起擦掉，不然旧圈会留在画面上）。
+        return self._cursor_region().boundingRect()
 
-        开了对称时必须把**镜像位置的光标圈也算进来**：
-        只擦主光标那一块的话，镜像那边的圈既画不出来（更新区域被裁掉，
-        看着就是「对称那边不显示光标」），画过之后又擦不掉
-        （沿着轨迹留下一串残影）。
-        """
+    def _cursor_region(self) -> QRegion:
+        """单独刷新每个对称光标，避免扫过光标之间的空白区域。"""
         if not self._inside or self.tool not in ("brush", "eraser", "smudge"):
-            return QRect()
+            return QRegion()
+        if self.uses_pixel_pen():
+            out = QRegion()
+            view = self.view_transform()
+            for tip in self._pixel_tips():
+                rect = view.mapRect(tip).toAlignedRect().adjusted(-3, -3, 3, 3)
+                out = out.united(QRegion(rect))
+            return out
         b = self.active_brush()
         d = b.diameter(1.0) * self.zoom
         if self.tool != "eraser":
@@ -973,10 +1240,10 @@ class Canvas(QWidget):
                 if abs(c.x() - self._mouse.x()) > 0.5 or \
                         abs(c.y() - self._mouse.y()) > 0.5:
                     centers.append(c)
-        out = QRect()
+        out = QRegion()
         for c in centers:
             r = QRect(int(c.x() - d / 2), int(c.y() - d / 2), int(d) + 1, int(d) + 1)
-            out = r if out.isNull() else out.united(r)
+            out = out.united(QRegion(r))
         return out
 
     def show_range_preview(self):
@@ -990,32 +1257,24 @@ class Canvas(QWidget):
         self.update()
         QTimer.singleShot(1250, self.update)
 
-    def _refresh(self, doc_rect: QRect):
-        # 关键：把「上一次」和「这一次」的光标圈都并进重绘区。
-        # 只重绘笔迹那一小块的话，之前画在屏幕上的圆圈擦不掉，
-        # 沿着笔迹就会留下一串淡淡的月牙弧线（用户反馈的那个 bug）。
-        # 开了对称时 _cursor_rect() 已经把镜像位置的圈也算进去了，
-        # 所以镜像那一边同样会被擦干净 —— 不会留残影。
-        cur = self._cursor_rect()
-        upd = cur.united(getattr(self, "_prev_cursor", QRect()))
-        self._prev_cursor = cur
+    def _refresh(self, doc_rect: QRect | QRegion):
+        cursor = self._cursor_region()
+        update = cursor.united(self._prev_cursor)
+        self._prev_cursor = cursor
         if doc_rect is not None and not doc_rect.isEmpty():
             self.doc.recompose(doc_rect)
-            tl = self.doc_to_screen(QPointF(doc_rect.left(), doc_rect.top()))
-            br = self.doc_to_screen(QPointF(doc_rect.right() + 1,
-                                            doc_rect.bottom() + 1))
-            upd = upd.united(QRect(int(tl.x()) - 3, int(tl.y()) - 3,
-                                   int(br.x() - tl.x()) + 7,
-                                   int(br.y() - tl.y()) + 7))
-        if not upd.isEmpty():
-            # 掉帧（一次跳很远）时脏区会很大，局部刷新容易在边界留下上一帧的像素，
-            # 看着就是一条条「显现边缘」。脏区超过可见面积的 35% 就整块重绘，
-            # 代价差不多，但绝不会留残影。
-            area = self.width() * self.height()
-            if area <= 0 or upd.width() * upd.height() > area * 0.35:
+            regions = doc_rect if isinstance(doc_rect, QRegion) else (doc_rect,)
+            view = self.view_transform()
+            for rect in regions:
+                margin = view.mapRect(QRectF(rect)).toAlignedRect().adjusted(-3, -3, 3, 3)
+                update = update.united(QRegion(margin))
+        update = update.intersected(self.rect())
+        if not update.isEmpty():
+            pixels = sum(r.width() * r.height() for r in update)
+            if pixels > self.width() * self.height() * 0.35:
                 self.update()
             else:
-                self.update(upd)
+                self.update(update)
 
     # ------------------------------------------------------------ 指针
     def _pressure_for_mouse(self, pos: QPointF) -> float:
@@ -1045,10 +1304,22 @@ class Canvas(QWidget):
         # 滤镜预览中：只有「会改动内容」的操作才拦（落笔 / 填充 / 选色之外的工具）。
         # 平移画布（空格拖、中键、抓手）和吸管不该弹框 —— 用户只是想看看别处。
         if self.filter_guard is not None:
-            moving = (button != Qt.LeftButton or self._space
+            moving = (button != Qt.LeftButton or self._space or self.temporary_eyedropper
                       or self.tool in ("hand", "eyedropper"))
             if not moving and self.filter_guard() != "none":
                 return
+        if button == Qt.MiddleButton or self._space or self.tool == "hand":
+            self._panning = True
+            self._auto_fit = False
+            self._pan_from = pos
+            self._pan_origin = (self.ox, self.oy)
+            self.setCursor(Qt.ClosedHandCursor)
+            return
+
+        if self.temporary_eyedropper:
+            if button == Qt.LeftButton:
+                self.sample_color(pos)
+            return
         # 在画布上动手了：图层面板里「选中的文字」要取消，
         # 否则之后按 Backspace 会去删上一次选的那段字，而不是当前图层。
         if self.tool != "text":
@@ -1073,16 +1344,9 @@ class Canvas(QWidget):
                 self._cursor_key = Qt.ClosedHandCursor
             self._tf_pre = self._tf.state()            # 这一步调整之前的样子
             self._tf_start = self.screen_to_doc(pos)
-            self._tf_saved = (QPointF(self._tf.center), self._tf.w, self._tf.h, self._tf.angle)
+            center, w, h = self._tf.geometry()
+            self._tf_saved = (QPointF(center), w, h, self._tf.angle)
             return
-        if button == Qt.MiddleButton or self._space or self.tool == "hand":
-            self._panning = True
-            self._auto_fit = False
-            self._pan_from = pos
-            self._pan_origin = (self.ox, self.oy)
-            self.setCursor(Qt.ClosedHandCursor)
-            return
-
         if button == Qt.RightButton:
             return
 
@@ -1113,11 +1377,7 @@ class Canvas(QWidget):
             return
 
         if self.tool == "eyedropper":
-            d = self.screen_to_doc(pos)
-            c = self.doc.sample(int(d.x()), int(d.y()))
-            if c.alpha() > 0:
-                self.color = QColor(c)
-                self.colorPicked.emit(self.color)
+            self.sample_color(pos)
             return
 
         if self.tool == "bucket":
@@ -1145,13 +1405,18 @@ class Canvas(QWidget):
                 return
             self._stroke_pending = None
             self._stroke_timer.stop()
-            self._stroke = Stroke(self.doc, layer, self.active_brush(), self.color,
-                                  erase=(self.tool == "eraser" or self._tablet_erase),
-                                  sym=self.symmetry)
+            erase = self.tool == "eraser" or self._tablet_erase
+            brush = self.active_brush()
+            if self.uses_pixel_pen():
+                self._stroke = PixelStroke(self.doc, layer, int(round(brush.size)),
+                                          self.color, erase, self.symmetry)
+            else:
+                self._stroke = Stroke(self.doc, layer, brush, self.color,
+                                      erase=erase, sym=self.symmetry)
             r = self._stroke.begin(self.screen_to_doc(pos), pressure)
-            if not r.isEmpty():
+            if not r.isEmpty() and not self.uses_pixel_pen():
                 self.brushUsed.emit()
-            self._refresh(r)
+            self._refresh(self._stroke.changed_region if self._stroke.changed_region is not None else r)
             return
 
         if self.tool == "smudge":
@@ -1161,6 +1426,8 @@ class Canvas(QWidget):
             if self.doc.is_locked(layer):
                 self.blocked.emit(f"「{layer.name}」已锁定，先解锁再涂抹")
                 return
+            self._stroke_pending = None
+            self._stroke_timer.stop()
             self._smudge = SmudgeStroke(self.doc, layer, self.active_brush(),
                                         self.smudge_strength, self.symmetry)
             r = self._smudge.begin(self.screen_to_doc(pos), pressure)
@@ -1176,7 +1443,7 @@ class Canvas(QWidget):
                 self._text_move = [_hit, d0, _hit.x, _hit.y]
                 self.setCursor(Qt.ClosedHandCursor)
                 return
-            if self.move_auto_select:
+            if self.move_auto_select and not self.doc.has_selection():
                 picked = self.pick_layer_at(self.screen_to_doc(pos))
                 if picked is None and self._pick_skipped is not None:
                     self.blocked.emit(
@@ -1218,7 +1485,8 @@ class Canvas(QWidget):
                 return
             self._shape_start = self.screen_to_doc(pos)
             self._shape_end = QPointF(self._shape_start)
-            self._shape_before = layer.image.copy()
+            self._shape_before = QImage(layer.image)
+            self._pixel_shape_preview = None
             self.update()
             return
 
@@ -1232,7 +1500,11 @@ class Canvas(QWidget):
                 self._sel_mode = "new"
             self._sel_points = [self._sel_start]
             self._sel_path = QPainterPath()
+            self._pixel_sel_preview = None
+            if self.doc.pixel_art and self.tool != "lasso":
+                self._build_sel_preview(self._sel_start)
             self._ants_timer.start()
+            self.update()
 
     def pointer_move(self, pos: QPointF, pressure: float):
         dt = QPointF(pos.x() - self._mouse.x(), pos.y() - self._mouse.y())
@@ -1245,6 +1517,9 @@ class Canvas(QWidget):
         # 会一直留在画布边缘（用户反馈的「光标卡在边缘」）。
         self._inside = self.rect().contains(QPoint(int(pos.x()), int(pos.y())))
 
+        if self.temporary_eyedropper and not self._panning:
+            self.cursorMoved.emit(self.screen_to_doc(pos))
+            return
         if self._tf is not None:
             self._tf_apply_cursor(pos)      # 框内/边/角/框外 各有各的光标
 
@@ -1257,11 +1532,12 @@ class Canvas(QWidget):
 
         if self._float_drag is not None and self._float is not None:
             f = self._float
-            f["pos"] = self.screen_to_doc(pos) - self._float_drag
-            if self._float_sel is not None:
-                dx = f["pos"].x() - f["origin"].x()
-                dy = f["pos"].y() - f["origin"].y()
-                self.doc.selection = self._float_sel.translated(dx, dy)
+            drop = self.screen_to_doc(pos) - self._float_drag
+            f["pos"] = QPointF(drop.toPoint()) if self.doc.pixel_art else drop
+            path, _owner = f["selection"]
+            if path is not None:
+                delta = f["pos"] - f["origin"]
+                self.doc.restore_selection((path.translated(delta.x(), delta.y()), f["layer"]))
             self.update()
             self.cursorMoved.emit(self.screen_to_doc(pos))
             return
@@ -1307,20 +1583,15 @@ class Canvas(QWidget):
         if self._shape_start is not None:
             d = self.screen_to_doc(pos)
             self._shape_end = self._constrain_shape(d)
+            self._pixel_shape_preview = None
             self.update()
             self.cursorMoved.emit(d)
             return
 
-        if self._stroke is not None:
+        if self._stroke is not None or self._smudge is not None:
             self._stroke_pending = (QPointF(pos), pressure)
             if not self._stroke_timer.isActive():
                 self._stroke_timer.start()
-            return
-
-        if self._smudge is not None:
-            r = self._smudge.move(self.screen_to_doc(pos), pressure)
-            self._refresh(r if r is not None else QRect())
-            self.pressureChanged.emit(pressure)
             return
 
         if self._sel_start is not None:
@@ -1339,21 +1610,25 @@ class Canvas(QWidget):
             # 只重画笔尖圈那一小块。整块画布重绘（合成图 + 棋盘 + 所有叠加层）
             # 在 200px 大笔刷下要十几毫秒，鼠标一动就是满帧重画 —— 看起来就是
             # 「圆圈跟不上手、卡卡的」。擦掉旧圈 + 画新圈，两个小方块就够。
-            cur = self._cursor_rect()
-            upd = cur.united(getattr(self, "_prev_cursor", QRect()))
+            cur = self._cursor_region()
+            upd = cur.united(self._prev_cursor)
             if not upd.isEmpty():
                 self.update(upd)
             self._prev_cursor = cur
 
     def _flush_stroke_move(self):
         """把合并后的最新笔触点真正落到 Stroke，避免鼠标事件排队。"""
-        if self._stroke is None or self._stroke_pending is None:
+        stroke = self._stroke or self._smudge
+        if stroke is None or self._stroke_pending is None:
             self._stroke_timer.stop()
             return
         pos, pressure = self._stroke_pending
         self._stroke_pending = None
-        r = self._stroke.move(self.screen_to_doc(pos), pressure)
-        self._refresh(r if r is not None else QRect())
+        r = stroke.move(self.screen_to_doc(pos), pressure)
+        region = getattr(stroke, "changed_region", None)
+        if region is not None and not r.isEmpty():
+            r = region
+        self._refresh(r)
         self.pressureChanged.emit(pressure)
         if self._stroke_pending is None:
             self._stroke_timer.stop()
@@ -1380,17 +1655,6 @@ class Canvas(QWidget):
             self.doc.recompose()
             self.update()
             return
-        if self._float_drag is not None and self._float is not None:
-            f = self._float
-            f["pos"] = self.screen_to_doc(pos) - self._float_drag
-            if self._float_sel is not None:
-                dx = f["pos"].x() - f["origin"].x()
-                dy = f["pos"].y() - f["origin"].y()
-                self.doc.selection = self._float_sel.translated(dx, dy)
-            self.update()
-            self.cursorMoved.emit(self.screen_to_doc(pos))
-            return
-
         if self._sym_drag:
             self._sym_drag = False
             self._sym_hot = False
@@ -1400,25 +1664,36 @@ class Canvas(QWidget):
             return
         if self._panning:
             self._panning = False
-            self.setCursor(Qt.OpenHandCursor if self.tool == "hand" else
-                           (Qt.BlankCursor if self.tool in ("brush", "eraser", "smudge")
-                           else Qt.CrossCursor))
+            if self._space:
+                self._cursor_key = None
+                self.setCursor(Qt.OpenHandCursor)
+            elif self._tf is not None:
+                self._cursor_key = None
+                self._tf_apply_cursor(self._mouse)
+            else:
+                self.setCursor(self._tool_cursor())
             return
         if self._stroke is not None:
             self._flush_stroke_move()
             self._stroke_timer.stop()
             edit = self._stroke.end()
+            damage = self._stroke.changed_region
             self._stroke = None
             if edit is not None:
+                if damage is not None and not damage.isEmpty():
+                    self._refresh(damage)
                 self.doc.push(edit)
                 self.historyChanged.emit()
                 self.docChanged.emit()
             return
 
         if self._smudge is not None:
+            self._flush_stroke_move()
+            self._stroke_timer.stop()
             edit = self._smudge.end()
             self._smudge = None
             if edit is not None:
+                self._refresh(edit.rect)
                 self.doc.push(edit)
                 self.historyChanged.emit()
                 self.docChanged.emit()
@@ -1428,7 +1703,9 @@ class Canvas(QWidget):
             pre = getattr(self, "_tf_pre", None)
             if pre is not None and self._tf_mode is not None:
                 if not self._tf_same(pre, self._tf.state()):
-                    self._tf.steps.append(pre)     # 记一步，Ctrl+Z 可以退回来
+                    self._tf.remember_step(pre)     # 记一步，Ctrl+Z 可以退回来
+                    self._tf_step_t = 0.0
+                    self.historyChanged.emit()
             self._tf_pre = None
             self._tf_mode = None
             self._tf_handle = -1
@@ -1457,7 +1734,7 @@ class Canvas(QWidget):
                 for op in ops:
                     op.render(0.0, 0.0)
             self.doc.recompose()
-            self.update()
+            self.sync_selection_ants()
             return
 
         if self._shape_start is not None:
@@ -1465,8 +1742,8 @@ class Canvas(QWidget):
             return
         if self._sel_start is not None:
             self._commit_selection()
-            self._sel_start = None
-            self._sel_path = None
+            self._sel_start = self._sel_path = self._pixel_sel_preview = None
+            self._sel_points.clear()
             self.update()
 
     def pick_layer_at(self, point: QPointF):
@@ -1502,7 +1779,14 @@ class Canvas(QWidget):
             return False
         if self._tf is not None:
             return True
-        self._tf = TransformOp(self.doc, layer)
+        self.commit_float()
+        transform = TransformOp(self.doc, layer)
+        if self.doc.pixel_art and not image_has_content(transform.content):
+            self.blocked.emit("当前图层或选区没有可变换的像素")
+            return False
+        self._tf = transform
+        self._tf_step_t = 0.0
+        self._tf_step_field = None
         self._tf.render()
         self.doc.recompose()
         self._cursor_key = None
@@ -1514,6 +1798,9 @@ class Canvas(QWidget):
     def has_transform(self) -> bool:
         return self._tf is not None
 
+    def can_redo_transform(self) -> bool:
+        return self._tf is not None and bool(self._tf.redo_steps)
+
     def tf_base_size(self):
         tf = self._tf
         if tf is None:
@@ -1524,20 +1811,22 @@ class Canvas(QWidget):
         bw, _ = self.tf_base_size()
         return 100.0 * (self._tf.w / bw if self._tf is not None else 1.0)
 
-    def _tf_mark_step(self):
+    def _tf_mark_step(self, field):
         """滑杆类改动：0.8 秒内的连续变化只算一步，免得撤回要按几十次。"""
         tf = self._tf
         if tf is None:
             return
         now = time.monotonic()
-        if now - getattr(self, "_tf_step_t", 0.0) > 0.8:
-            tf.steps.append(tf.state())
+        if tf.redo_steps or field != self._tf_step_field or now - self._tf_step_t > 0.8:
+            tf.remember_step(tf.state())
+            self.historyChanged.emit()
         self._tf_step_t = now
+        self._tf_step_field = field
 
     def tf_set_angle(self, deg: float):
         if self._tf is None:
             return
-        self._tf_mark_step()
+        self._tf_mark_step("angle")
         self._tf.angle = float(deg)
         self._tf.render()
         self.doc.recompose()
@@ -1546,7 +1835,7 @@ class Canvas(QWidget):
     def tf_set_scale(self, pct: float):
         if self._tf is None:
             return
-        self._tf_mark_step()
+        self._tf_mark_step("scale")
         bw, bh = self.tf_base_size()
         k = max(0.02, float(pct) / 100.0)
         self._tf.w = bw * k
@@ -1561,27 +1850,33 @@ class Canvas(QWidget):
                 and abs(a[1] - b[1]) < 0.01 and abs(a[2] - b[2]) < 0.01
                 and abs(a[3] - b[3]) < 0.01 and a[4] == b[4] and a[5] == b[5])
 
-    def tf_step_back(self) -> bool:
-        """自由变换里退一步：回到上一次调整之前的样子（不是整件事取消）。
-
-        返回 False 表示已经退到头了，调用方可以去取消整个变换。
-        """
+    def _tf_history_step(self, source, target):
+        if not source:
+            return False
         tf = self._tf
-        if tf is None:
-            return False
-        if not tf.steps:
-            return False
-        tf.set_state(tf.steps.pop())
+        target.append(tf.state())
+        tf.set_state(source.pop())
+        self._tf_step_t = 0.0
         tf.render()
         self.doc.recompose()
         self.update()
-        self.transformChanged.emit(True)      # 选项栏滑杆跟着回去
+        self.transformChanged.emit(True)
         return True
+
+    def tf_step_back(self) -> bool:
+        tf = self._tf
+        return tf is not None and self._tf_history_step(tf.steps, tf.redo_steps)
+
+    def tf_step_forward(self) -> bool:
+        tf = self._tf
+        return tf is not None and self._tf_history_step(tf.redo_steps, tf.steps)
 
     def tf_flip(self, horizontal: bool):
         if self._tf is None:
             return
-        self._tf.steps.append(self._tf.state())
+        self._tf.remember_step(self._tf.state())
+        self._tf_step_t = 0.0
+        self.historyChanged.emit()
         if horizontal:
             self._tf.flip_h = not self._tf.flip_h
         else:
@@ -1605,7 +1900,7 @@ class Canvas(QWidget):
             QApplication.restoreOverrideCursor()
         self.doc.push(edit)
         self.doc.recompose()
-        self.update()
+        self.sync_selection_ants()
         self.historyChanged.emit()
         self.docChanged.emit()
         self._cursor_key = None
@@ -1671,7 +1966,7 @@ class Canvas(QWidget):
         if mode == "rotate":
             return self._rotate_cursor()
         if mode == "scale":
-            c = self.doc_to_screen(tf.center)
+            c = self.doc_to_screen(tf.geometry()[0])
             hp = self.doc_to_screen(tf.handles()[idx])
             ang = math.degrees(math.atan2(hp.y() - c.y(), hp.x() - c.x())) % 180.0
             if ang < 22.5 or ang >= 157.5:
@@ -1710,21 +2005,22 @@ class Canvas(QWidget):
         tf = self._tf
         if tf is None:
             return (None, -1)
-        for i, hp in enumerate(tf.handles()):
-            d = self.doc_to_screen(hp) - pos
-            if abs(d.x()) + abs(d.y()) <= 9:
-                return ("scale", i)
+        center, w, h = tf.geometry()
+        limit = min(9, max(2, min(w, h) * self.zoom * 0.28)) if self.doc.pixel_art else 9
+        distances = [(self.doc_to_screen(hp) - pos).manhattanLength() for hp in tf.handles()]
+        index = min(range(len(distances)), key=distances.__getitem__)
+        if distances[index] <= limit:
+            return ("scale", index)
         # 转成局部坐标判断是否在框内
-        d = QPointF(pos.x() - self.ox, pos.y() - self.oy)
-        d = QPointF(d.x() / self.zoom, d.y() / self.zoom)
-        rel = d - tf.center
+        d = self.screen_to_doc(pos)
+        rel = d - center
         rad = math.radians(-tf.angle)
         lx = rel.x() * math.cos(rad) - rel.y() * math.sin(rad)
         ly = rel.x() * math.sin(rad) + rel.y() * math.cos(rad)
-        if abs(lx) <= tf.w / 2 and abs(ly) <= tf.h / 2:
+        if abs(lx) <= w / 2 and abs(ly) <= h / 2:
             return ("move", -1)
         pad = 42 / max(0.05, self.zoom)
-        if abs(lx) <= tf.w / 2 + pad and abs(ly) <= tf.h / 2 + pad:
+        if abs(lx) <= w / 2 + pad and abs(ly) <= h / 2 + pad:
             return ("rotate", -1)
         return (None, -1)
 
@@ -1737,8 +2033,10 @@ class Canvas(QWidget):
         c0, w0, h0, a0 = self._tf_saved
         cur = self.screen_to_doc(pos)
         if self._tf_mode == "move":
-            tf.center = QPointF(c0.x() + (cur.x() - self._tf_start.x()),
-                                c0.y() + (cur.y() - self._tf_start.y()))
+            delta = cur - self._tf_start
+            if self.doc.pixel_art:
+                delta = QPointF(delta.toPoint())
+            tf.center = c0 + delta
         elif self._tf_mode == "rotate":
             ang0 = math.atan2(self._tf_start.y() - c0.y(), self._tf_start.x() - c0.x())
             ang1 = math.atan2(cur.y() - c0.y(), cur.x() - c0.x())
@@ -1754,8 +2052,9 @@ class Canvas(QWidget):
             idx = self._tf_handle
             hx = 0 if idx in (1, 5) else (-1 if idx in (0, 6, 7) else 1)
             hy = 0 if idx in (3, 7) else (-1 if idx in (0, 1, 2) else 1)
-            nw = max(4.0, abs(lx) * 2) if hx else w0
-            nh = max(4.0, abs(ly) * 2) if hy else h0
+            minimum = 1.0 if self.doc.pixel_art else 4.0
+            nw = max(minimum, abs(lx) * 2) if hx else w0
+            nh = max(minimum, abs(ly) * 2) if hy else h0
             if QApplication.keyboardModifiers() & Qt.ShiftModifier and hx and hy:
                 k = max(nw / max(1.0, w0), nh / max(1.0, h0))
                 nw, nh = w0 * k, h0 * k
@@ -1783,15 +2082,94 @@ class Canvas(QWidget):
     def _shape_rect(self) -> QRectF:
         return QRectF(self._shape_start, self._shape_end).normalized()
 
+    def _pixel_shape(self):
+        """同一份按像素格生成的图像用于预览和提交。"""
+        if self._pixel_shape_preview is not None:
+            return self._pixel_shape_preview
+        start, end = self._shape_start, self._shape_end
+        x0, x1 = sorted((math.floor(start.x()), math.floor(end.x())))
+        y0, y1 = sorted((math.floor(start.y()), math.floor(end.y())))
+        width = self.pixel_shape_width
+        outer = QRect(QPoint(x0, y0), QPoint(x1, y1))
+        draw_line = self.tool == "line"
+        bounds = (outer.united(pixel_stamp_rect(start, width))
+                  .united(pixel_stamp_rect(end, width))) if draw_line else outer
+        bounds = bounds.intersected(self.doc.snap())
+        if self.doc.has_selection():
+            bounds = bounds.intersected(self.doc.selection.boundingRect().toAlignedRect())
+        image = QImage(bounds.size(), QImage.Format_ARGB32_Premultiplied)
+        self._pixel_shape_preview = (bounds, image)
+        if image.isNull():
+            return self._pixel_shape_preview
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        painter.translate(-bounds.x(), -bounds.y())
+        if self.doc.has_selection():
+            painter.setClipPath(self.doc.selection)
+        if draw_line:
+            for pos in pixel_line(start, end):
+                painter.fillRect(pixel_stamp_rect(pos, width), self.color)
+        else:
+            painter.setClipRect(outer, Qt.IntersectClip)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.color)
+            ellipse = self.tool == "ellipse_shape"
+            self._fill_pixel_shape(painter, outer, ellipse)
+            inner = outer.adjusted(width, width, -width, -width)
+            if not self.shape_fill and not inner.isEmpty():
+                painter.setCompositionMode(QPainter.CompositionMode_Clear)
+                self._fill_pixel_shape(painter, inner, ellipse)
+        painter.end()
+        return self._pixel_shape_preview
+
+    @staticmethod
+    def _fill_pixel_shape(painter, rect, ellipse):
+        if not ellipse or rect.width() == 1 or rect.height() == 1:
+            painter.drawRect(rect)
+            return
+        # 测试每行像素中心是否落在椭圆内，左右与上下保持对称。
+        rx, ry = rect.width() / 2.0, rect.height() / 2.0
+        cx, cy = rect.x() + rx, rect.y() + ry
+        brush = painter.brush()
+        for y in range(rect.top(), rect.bottom() + 1):
+            dy = (y + 0.5 - cy) / ry
+            dx = rx * math.sqrt(max(0.0, 1.0 - dy * dy))
+            left = math.ceil(cx - dx - 0.5)
+            right = math.floor(cx + dx - 0.5)
+            if right >= left:
+                painter.fillRect(left, y, right - left + 1, 1, brush)
+
+    def _draw_pixel_shape_preview(self, painter):
+        if self._shape_start is None:
+            return
+        rect, image = self._pixel_shape()
+        if not image.isNull():
+            painter.save()
+            painter.setTransform(self.view_transform())
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+            painter.drawImage(rect.topLeft(), image)
+            painter.restore()
+
     def _commit_shape(self):
         layer = self.doc.layer
         start, end = self._shape_start, self._shape_end
+        pixel_shape = self._pixel_shape() if self.doc.pixel_art else None
         self._shape_start = None
         self._shape_end = None
+        self._pixel_shape_preview = None
         before = self._shape_before
         self._shape_before = None
         self.update()
         if layer is None or before is None:
+            return
+        if pixel_shape is not None:
+            box, image = pixel_shape
+            if not image_has_content(image):
+                return
+            painter = QPainter(layer.image)
+            painter.drawImage(box.topLeft(), image)
+            painter.end()
+            self._record_shape(layer, box, before)
             return
         w = max(1.0, self.shape_width)
         p = QPainter(layer.image)
@@ -1819,6 +2197,10 @@ class Canvas(QWidget):
         # 得等下一次别的操作把那一块重画出来才显示。
         box = r.toAlignedRect().adjusted(-pad, -pad, pad, pad)
         box = box.intersected(QRect(0, 0, layer.image.width(), layer.image.height()))
+        if not box.isEmpty():
+            self._record_shape(layer, box, before)
+
+    def _record_shape(self, layer, box, before):
         layer.touch()
         layer.has_content = True
         self.doc.recompose(box)
@@ -1838,31 +2220,54 @@ class Canvas(QWidget):
                 poly.lineTo(pt)
             path = poly
         else:
-            r = QRectF(self._sel_start, cur).normalized()
-            if self.tool == "ellipse":
+            if self.doc.pixel_art:
+                start = self._sel_start
+                x0, x1 = sorted((math.floor(start.x()), math.floor(cur.x())))
+                y0, y1 = sorted((math.floor(start.y()), math.floor(cur.y())))
+                r = QRectF(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+            else:
+                r = QRectF(self._sel_start, cur).normalized()
+            if self.tool == "ellipse" and (not self.doc.pixel_art or
+                                           (r.width() > 1 and r.height() > 1)):
                 path.addEllipse(r)
             else:
                 path.addRect(r)
         self._sel_path = path
+        self._pixel_sel_preview = None
+
+    def _combine_selection(self, path):
+        if self.doc.has_selection():
+            region = self.doc.selection
+            if self._sel_mode == "add":
+                return region.united(path)
+            if self._sel_mode == "sub":
+                return region.subtracted(path)
+        return path
+
+    def _pixel_selection_preview(self):
+        if self._pixel_sel_preview is None:
+            path = pixel_selection_path(self._sel_path, self.doc.snap())
+            self._pixel_sel_preview = self._combine_selection(path)
+        return self._pixel_sel_preview
 
     def _commit_selection(self):
         path = self._sel_path
+        if self.doc.pixel_art and path is not None:
+            self.doc.set_selection(self._pixel_selection_preview())
+            self.sync_selection_ants()
+            return
         if path is None:
             self.doc.clear_selection()
+            self.sync_selection_ants()
             return
         if self.tool == "lasso" and len(self._sel_points) > 2:
             path.closeSubpath()
         if path.isEmpty():
             if self._sel_mode in ("new",):
                 self.doc.clear_selection()
+                self.sync_selection_ants()
             return
-        if self._sel_mode == "add" and self.doc.has_selection():
-            self.doc.set_selection(self.doc.selection.united(path))
-        elif self._sel_mode == "sub" and self.doc.has_selection():
-            self.doc.set_selection(self.doc.selection.subtracted(path))
-        else:
-            self.doc.set_selection(path)
-        self.selectionMade.emit()
+        self.doc.set_selection(self._combine_selection(path))
         self.sync_selection_ants()
 
     # ------------------------------------------------------------ 事件
@@ -1891,13 +2296,13 @@ class Canvas(QWidget):
         省下十几毫秒，手感就是从「发涩」变成「跟手」。
         """
         if self._inside and self.tool in ("brush", "eraser", "smudge"):
-            self._prev_cursor = QRect()      # 圈的大小变了，旧位置整块重画
+            self._prev_cursor = QRegion()      # 圈的大小变了，旧位置整块重画
             self.update()
 
     def _mark_inside(self, v: bool):
         if self._inside != v:
             self._inside = v
-            self._prev_cursor = QRect()      # 进出画布时光标圈整块重画，旧位置作废
+            self._prev_cursor = QRegion()      # 进出画布时光标圈整块重画，旧位置作废
             if self.tool in ("brush", "eraser", "smudge"):
                 self.update()
 
@@ -1908,9 +2313,11 @@ class Canvas(QWidget):
         enterEvent / mouseMoveEvent，光标就会一直停在「上一个工作区」的样子 ——
         用户反馈的「回到画布没切回画笔光标」就是这个。
         """
-        if self._tf is not None:
+        if self.temporary_eyedropper and not self._panning:
+            want = Qt.CrossCursor
+        elif self._tf is not None:
             return                  # 变换模式下由 _tf_apply_cursor 按落点给光标
-        if self._panning or self._sym_drag:
+        elif self._panning or self._sym_drag:
             want = Qt.ClosedHandCursor
         elif self._sym_hot and not self.symmetry.get("locked", False):
             # 固定状态下哪怕 _sym_hot 还是旧的 True，也不能给手形光标
@@ -1942,7 +2349,7 @@ class Canvas(QWidget):
         if w is self or (w is not None and self.isAncestorOf(w)):
             return
         self._mark_inside(False)
-        self._prev_cursor = QRect()
+        self._prev_cursor = QRegion()
         self.update()
 
     def enterEvent(self, e):
@@ -1957,7 +2364,7 @@ class Canvas(QWidget):
         self._mark_inside(False)
         # 无条件重绘一次：贴着边缘出去时，最后一次局部刷新只擦了光标圈那一小块，
         # 圈正好压在边界上就会留半圈在那儿。整块重画一次最省心（只在离开时发生）。
-        self._prev_cursor = QRect()
+        self._prev_cursor = QRegion()
         self.update()
         super().leaveEvent(e)
 
@@ -2029,105 +2436,85 @@ class Canvas(QWidget):
             return False
 
     def event(self, e):
-        # 触摸板双指捏合：Windows / macOS 走 NativeGesture 这条通道，
-        # 不接的话触摸板用户根本放不大画布（滚轮事件在触摸板上不是「捏合」）。
         if e.type() == QEvent.NativeGesture:
-            gt = e.gestureType()
-            if gt in (Qt.ZoomNativeGesture, Qt.SmartZoomNativeGesture):
-                pos = QPointF(e.position())
-                factor = 1.0 + float(e.value())
-                factor = max(0.2, min(5.0, factor))
-                self.set_zoom(self.zoom * factor, pos)
-                return True
-        # 触摸屏 / 部分驱动把捏合送成 QPinchGesture
+            kind = e.gestureType()
+            anchor = e.position()
+            if kind in (Qt.ZoomNativeGesture, Qt.SmartZoomNativeGesture):
+                factor = max(0.2, min(5.0, 1.0 + e.value()))
+                self.set_zoom(self.zoom * factor, anchor)
+            elif kind == Qt.PanNativeGesture:
+                self.pan_view(e.delta())
+            elif kind == Qt.RotateNativeGesture:
+                self.set_view_angle(self.view_angle + e.value(), anchor)
+            else:
+                return super().event(e)
+            e.accept()
+            return True
         if e.type() == QEvent.Gesture:
-            for g in e.gestures():
-                if g.gestureType() != Qt.PinchGesture:
-                    continue
-                if g.state() == Qt.GestureUpdated:
-                    last = float(g.lastScaleFactor()) or 1.0
-                    f = float(g.scaleFactor()) / last
-                    if 0.2 < f < 5.0:
-                        self.set_zoom(self.zoom * f, QPointF(g.centerPoint()))
+            pinch = e.gesture(Qt.PinchGesture)
+            if pinch is not None:
+                if pinch.state() == Qt.GestureUpdated:
+                    flags = pinch.changeFlags()
+                    anchor = self.mapFromGlobal(pinch.centerPoint())
+                    if flags & pinch.CenterPointChanged:
+                        self.pan_view(pinch.centerPoint() - pinch.lastCenterPoint())
+                    if flags & pinch.ScaleFactorChanged:
+                        self.set_zoom(self.zoom * pinch.scaleFactor(), anchor)
+                    if flags & pinch.RotationAngleChanged:
+                        turn = math.remainder(pinch.rotationAngle() - pinch.lastRotationAngle(), 360)
+                        self.set_view_angle(self.view_angle + turn, anchor)
+                e.accept(pinch)
                 return True
         return super().event(e)
 
     def wheelEvent(self, e):
-        pos = QPointF(e.position())
-        mods = e.modifiers()
-        delta = e.angleDelta()
-        pd = e.pixelDelta()
-        # 触摸板 vs 鼠标：触摸板带滚动相位（Begin/Update/End），鼠标滚轮没有。
-        # 触摸板上两指滑 = 平移画布，捏合（驱动一般发 Ctrl+滚轮）= 缩放；
-        # 鼠标仍然是「滚轮缩放、Ctrl+滚轮调笔刷大小」。
-        touchpad = e.phase() != Qt.NoScrollPhase
-        if touchpad:
-            self._auto_fit = False
-            if mods & Qt.ControlModifier:
-                step = pd.y() if not pd.isNull() else delta.y() * 0.5
-                factor = max(0.5, min(2.0, 1.0 + step / 240.0))
-                self.set_zoom(self.zoom * factor, pos)
-                return
-            step = pd.y() if not pd.isNull() else delta.y() * 0.5
-            if mods & Qt.AltModifier:
-                # 触摸板：Alt + 双指上下 = 调当前工具的笔径（画笔 / 橡皮 / 涂抹各调各的）
-                if abs(step) > 0.01:
-                    b = self.active_brush()
-                    size = max(1.0, min(400.0, b.size * (1.0 + step / 300.0)))
-                    if b.kind in SPRAY_KINDS and b.spread > 0.001:
-                        size = min(size, b.spread)
-                    b.size = size
-                    self.brushSizeChanged.emit(size)
-                    self.update()
-                return
-            if mods & Qt.ShiftModifier:
-                # 触摸板：Shift + 双指上下 = 调不透明度
-                if abs(step) > 0.01:
-                    b = self.active_brush()
-                    v = max(0.01, min(1.0, b.opacity + step / 600.0))
-                    b.opacity = v
-                    self.brushOpacityChanged.emit(v)
-                    self.update()
-                return
-            dx = pd.x() if not pd.isNull() else delta.x() * 0.5
-            dy = pd.y() if not pd.isNull() else delta.y() * 0.5
-            self.ox += dx
-            self.oy += dy
-            self._text_follow()
-            self.update()
+        e.accept()
+        pos, mods = e.position(), e.modifiers()
+        angles, pixels = e.angleDelta(), e.pixelDelta()
+        if angles.isNull() and pixels.isNull():
             return
-        if not pd.isNull():
-            # 极少数鼠标也会给 pixelDelta：按平移处理，别当成缩放
-            self._auto_fit = False
-            self.ox += pd.x()
-            self.oy += pd.y()
-            self._text_follow()
-            self.update()
-            return
-        if mods & Qt.ControlModifier:
-            step = 1.0 + (0.06 if delta.y() > 0 else -0.06)
-            b = self.active_brush()
-            size = max(1.0, min(2000.0, b.size * step))
-            b.size = size
+
+        # Windows 的滚动消息可能没有滚动相位或像素增量。
+        touchpad = (e.deviceType() == QInputDevice.DeviceType.TouchPad
+                    or e.phase() != Qt.NoScrollPhase or not pixels.isNull()
+                    or e.source() == Qt.MouseEventSynthesizedBySystem
+                    or angles.x() % 120 != 0 or angles.y() % 120 != 0)
+        delta = QPointF(pixels) if not pixels.isNull() else QPointF(angles) * 0.5
+        step = delta.y()
+        ctrl, alt, shift = (bool(mods & key) for key in
+                            (Qt.ControlModifier, Qt.AltModifier, Qt.ShiftModifier))
+
+        if alt and not (ctrl or shift):
+            self.rotate_view(step / 60.0)
+        elif step and ctrl and alt:
+            brush = self.active_brush()
+            if self.uses_pixel_pen():
+                size = max(1, min(400, int(round(brush.size)) + (1 if step > 0 else -1)))
+            else:
+                size = max(1.0, min(400.0, brush.size * math.exp(max(-2.0, min(2.0, step / 300)))))
+            if brush.kind in SPRAY_KINDS and brush.spread > 0.001:
+                size = min(size, brush.spread)
+            brush.size = size
             self.brushSizeChanged.emit(size)
             self.update()
-            return
-        if mods & Qt.ShiftModifier:
-            self._auto_fit = False
-            self.ox += delta.y() * 0.6
-            self._text_follow()
+        elif ctrl:
+            # 部分 Windows 驱动把捏合直接发成无相位的 Ctrl+滚轮。
+            factor = math.exp(max(-2.0, min(2.0, step / 210.0)))
+            self.set_zoom(self.zoom * factor, pos)
+        elif self._space or self.wheel_pan:
+            self.pan_view(delta)
+        elif touchpad and shift and step and not self.uses_pixel_pen():
+            brush = self.active_brush()
+            brush.opacity = max(0.01, min(1.0, brush.opacity + step / 600.0))
+            self.brushOpacityChanged.emit(brush.opacity)
             self.update()
-            return
-        if mods & Qt.AltModifier:
-            self._auto_fit = False
-            self.oy += delta.y() * 0.6
-            self._text_follow()
-            self.update()
-            return
-        factor = 1.0 + (delta.y() / 1200.0 if delta.y() else 0)
-        if abs(factor - 1.0) < 1e-6:
-            factor = 1.25 if delta.y() > 0 else 0.8
-        self.set_zoom(self.zoom * factor, pos)
+        elif touchpad or delta.x():
+            self.pan_view(delta)
+        elif shift:
+            self.pan_view(QPointF(step * 1.2, 0))
+        else:
+            factor = math.exp(max(-2.0, min(2.0, step / 600.0)))
+            self.set_zoom(self.zoom * factor, pos)
 
     def keyPressEvent(self, e: QKeyEvent):
         if self.filter_key is not None and self.filter_key(e.key()):
@@ -2161,23 +2548,29 @@ class Canvas(QWidget):
             self.update()
             e.accept()
             return
-        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
-            self._space = True
-            if not self._panning:
-                self.setCursor(Qt.OpenHandCursor)
-            e.accept()
-            return
         super().keyPressEvent(e)
 
-    def keyReleaseEvent(self, e: QKeyEvent):
-        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
-            self._space = False
-            if self.tool in ("brush", "eraser", "smudge"):
-                self.setCursor(Qt.BlankCursor)
-            elif self.tool == "hand":
-                self.setCursor(Qt.OpenHandCursor)
-            else:
-                self.setCursor(Qt.CrossCursor)
-            e.accept()
+    def set_space_pan(self, enabled):
+        if self._space == enabled:
             return
-        super().keyReleaseEvent(e)
+        self._space = enabled
+        if self._panning:
+            return
+        if enabled:
+            self.setCursor(Qt.OpenHandCursor)
+        elif self._tf is not None:
+            self._cursor_key = None
+            self._tf_apply_cursor(self._mouse)
+        else:
+            self.setCursor(self._tool_cursor())
+
+    def focusOutEvent(self, e):
+        if self._space:
+            self._space = False
+            if not self._panning:
+                if self._tf is not None:
+                    self._cursor_key = None
+                    self._tf_apply_cursor(self._mouse)
+                else:
+                    self.setCursor(self._tool_cursor())
+        super().focusOutEvent(e)

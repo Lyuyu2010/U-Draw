@@ -99,7 +99,7 @@ def main(argv) -> int:
         box = QMessageBox()
         box.setWindowTitle("卸载 %s" % APP_NAME)
         box.setText("确定要卸载 %s 吗？" % APP_NAME)
-        box.setInformativeText("安装目录：%s\n\n软件已保存的工程文件（.pcdraw）不会被删除。"
+        box.setInformativeText("安装目录：%s\n\n此操作会保留已保存的工程文件。"
                                % dest)
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.setDefaultButton(QMessageBox.No)

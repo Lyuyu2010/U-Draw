@@ -4,9 +4,10 @@ import hashlib
 import sys
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPixmap
 
 from core import Brush, preview_image
+from theme import C, mode
 
 THUMB_W, THUMB_H, THUMB_SS = 68, 35, 3
 THUMB_COLOR = QColor(226, 226, 226)
@@ -52,11 +53,21 @@ def _load_or_render(brush, path, w, h, ss) -> QPixmap:
         pm = QPixmap(str(path))
         if not pm.isNull():
             pm.setDevicePixelRatio(ss)
-            return pm
+            return _themed_preview(brush, pm)
     img = preview_image(brush, w, h, THUMB_COLOR, ss)
     pm = QPixmap.fromImage(img)
     pm.setDevicePixelRatio(ss)
-    return pm
+    return _themed_preview(brush, pm)
+
+
+def _themed_preview(brush, pixmap):
+    if mode() != "light" or brush.mode == "erase" or brush.kind in ("rainbow", "neon"):
+        return pixmap
+    painter = QPainter(pixmap)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(0, 0, pixmap.width(), pixmap.height(), QColor(C.TEXT))
+    painter.end()
+    return pixmap
 
 
 def thumb_pixmap(brush: Brush) -> QPixmap:

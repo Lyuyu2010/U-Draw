@@ -9,12 +9,57 @@
 """
 
 import os
+from importlib import metadata
+from pathlib import Path
+import platform
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.dirname(HERE)
 APP_EXE = "U Draw.exe"
+
+
+def build_native_render(work_dir):
+    """Build the optional Windows x64 raster helper with the local MSVC toolchain."""
+    if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
+        return None
+    compiler = shutil.which("cl")
+    env_script = None
+    if compiler is None:
+        vswhere = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)"))
+        vswhere /= "Microsoft Visual Studio/Installer/vswhere.exe"
+        if vswhere.is_file():
+            installation = subprocess.check_output(
+                [str(vswhere), "-latest", "-products", "*", "-requires",
+                 "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                 "-property", "installationPath"],
+                text=True, encoding="utf-8", errors="replace").strip()
+            if installation:
+                env_script = Path(installation) / "VC/Auxiliary/Build/vcvars64.bat"
+    if compiler is None and (env_script is None or not env_script.is_file()):
+        print("MSVC unavailable: packaging with Qt raster compositing")
+        return None
+    work = Path(work_dir).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    target = work / "udraw_render.dll"
+    with tempfile.TemporaryDirectory(prefix="native-render-", dir=work) as directory:
+        source = Path(HERE) / "native_render.cpp"
+        args = [compiler or "cl", "/nologo", "/LD", "/O2", "/W4", "/MT",
+                str(source), "/link", f"/OUT:{target}"]
+        if compiler:
+            subprocess.run(args, cwd=directory, check=True)
+        else:
+            script = Path(directory) / "compile.cmd"
+            script.write_text(f'@call "{env_script}" >nul\n'
+                              '@if errorlevel 1 exit /b 1\n'
+                              '@' + subprocess.list2cmdline(args) + '\n', encoding="utf-8")
+            subprocess.run([os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", script.name],
+                           cwd=directory, check=True)
+    return str(target)
+
 
 
 def main():
@@ -42,7 +87,9 @@ def main():
 
     # 图标由 make_app_icon.py 从 IMG_20261022_194513.png 生成（多尺寸 ico + 内联 png）
     import make_app_icon
-    ico = os.path.abspath(make_app_icon.main())
+    ico = os.path.join(HERE, "app_icon.ico")
+    if not os.path.isfile(ico):
+        ico = os.path.abspath(make_app_icon.main())
     print("icon:", ico, os.path.getsize(ico), "bytes")
 
     args = [
@@ -85,26 +132,55 @@ def main():
         if os.path.isfile(f):
             data += ["--add-data", f + ";PySide6/translations"]
 
-    # 内置笔刷缩略图：预生成，避免启动/滚动时逐支实时渲染
-    thumb_dir = os.path.join(HERE, "brush_thumbs")
-    if os.path.isdir(thumb_dir):
-        data += ["--add-data", thumb_dir + ";brush_thumbs"]
-        print("brush_thumbs:", len([f for f in os.listdir(thumb_dir) if f.endswith(".png")]), "个")
-    popup_dir = os.path.join(HERE, "brush_thumbs_popup")
-    if os.path.isdir(popup_dir):
-        data += ["--add-data", popup_dir + ";brush_thumbs_popup"]
-        print("brush_thumbs_popup:", len([f for f in os.listdir(popup_dir) if f.endswith(".png")]), "个")
+    welcome_art = os.path.join(HERE, "assets", "udraw-welcome.jpg")
+    data += ["--add-data", welcome_art + ";assets"]
 
-    # 文字库：内置字体（原版 PhotoCraft 自带的那几套 OFL 字体）
+    for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
+        data += ["--add-data", os.path.join(HERE, name) + ";."]
+    data += ["--add-data", os.path.join(HERE, "licenses") + ";licenses"]
+
+    # 内置字体及其 OFL 授权原文
     font_dir = os.path.join(HERE, "assets", "fonts")
     if os.path.isdir(font_dir):
         data += ["--add-data", font_dir + ";assets/fonts"]
         print("fonts:", len([f for f in os.listdir(font_dir) if f.lower().endswith((".ttf", ".otf"))]),
               "个")
-    args[-1:-1] = data
-
-    print(" ".join(args))
-    r = subprocess.run(args, cwd=HERE)
+    from make_brush_thumbs import generate
+    work_dir = os.path.join(HERE, "_build")
+    os.makedirs(work_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="pack-assets-", dir=work_dir) as thumb_assets:
+        native_lib = build_native_render(thumb_assets)
+        if native_lib:
+            data += ["--add-binary", native_lib + ";."]
+        python_license = Path(sys.base_prefix) / "LICENSE.txt"
+        if not python_license.is_file():
+            python_license = Path(sys.base_prefix) / "LICENSE"
+        license_dir = Path(thumb_assets) / "runtime-licenses"
+        license_dir.mkdir()
+        shutil.copyfile(python_license, license_dir / "Python-LICENSE.txt")
+        runtimes = ("numpy", "psd-tools", "Pillow", "attrs")
+        for package in runtimes:
+            dist = metadata.distribution(package)
+            for item in dist.files or ():
+                if ".dist-info" in item.parts[0] and item.parts[1:2] == ("licenses",):
+                    folder = "NumPy" if package == "numpy" else package
+                    destination = license_dir / folder / Path(*item.parts[2:])
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(dist.locate_file(item), destination)
+        from PySide6.QtCore import qVersion
+        (license_dir / "Versions.txt").write_text(
+            f"CPython {platform.python_version()}\nQt {qVersion()}\n"
+            f"PySide6 {metadata.version('pyside6-essentials')}\n"
+            f"Shiboken6 {metadata.version('shiboken6')}\n"
+            + "".join(f"{package} {metadata.version(package)}\n" for package in runtimes),
+            encoding="utf-8")
+        data += ["--add-data", str(license_dir) + ";licenses"]
+        print("brush previews:", generate(thumb_assets))
+        for folder in ("brush_thumbs", "brush_thumbs_popup"):
+            data += ["--add-data", os.path.join(thumb_assets, folder) + ";" + folder]
+        args[-1:-1] = data
+        print(" ".join(args))
+        r = subprocess.run(args, cwd=HERE)
     if r.returncode != 0:
         return r.returncode
     exe = os.path.join(out_dir, "U Draw", APP_EXE)

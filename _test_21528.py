@@ -6,7 +6,6 @@
 """
 import os, sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-sys.path.insert(0, r"C:\Users\20688\Desktop\U Draw Project files\app")
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QColor
@@ -65,13 +64,13 @@ check("leave 之后仍然不在画布内", c._inside is False)
 bp = win.brush_panel
 s0, o0 = bp.cb_psize.isChecked(), bp.cb_popacity.isChecked()
 check("两个开关的快捷键已注册",
-      win.a_psize.shortcut().toString() == "Shift+P"
-      and win.a_popacity.shortcut().toString() == "Shift+O",
-      f"{win.a_psize.shortcut().toString()} / {win.a_popacity.shortcut().toString()}")
-win.a_psize.trigger()
+      win.keys.values["压感控制大小"] == ("Shift+P",)
+      and win.keys.values["压感控制浓淡"] == ("Shift+O",))
+win.canvas.setFocus()
+QTest.keyClick(win.canvas, Qt.Key_P, Qt.ShiftModifier)
 check("Shift+P 切换了「压感控制大小」", bp.cb_psize.isChecked() != s0,
       f"{s0} -> {bp.cb_psize.isChecked()}")
-win.a_popacity.trigger()
+QTest.keyClick(win.canvas, Qt.Key_O, Qt.ShiftModifier)
 check("Shift+O 切换了「压感控制浓淡」", bp.cb_popacity.isChecked() != o0,
       f"{o0} -> {bp.cb_popacity.isChecked()}")
 check("状态栏有提示", "压感" in win.hint.text(), win.hint.text()[:30])

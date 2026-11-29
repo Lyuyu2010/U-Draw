@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
 import icons
 from canvas import load_image_file
 from panels import NoWheelSlider
-from theme import C
+from theme import C, bind_style
 
 TITLE_H = 28
 BAR_H = 30
@@ -189,11 +189,10 @@ class ReferenceWindow(QWidget):
         # 标题栏 / 底栏各自带不透明底色。
         # 以前是靠父窗口 paintEvent 画，依赖透明窗口的合成 —— 有些机器上那层
         # 合成没生效，标题栏就变成「白底浅字」（用户反馈的「颜色有问题」）。
-        self.setStyleSheet(
-            f"QWidget#refTop {{ background: {C.CHROME};"
+        bind_style(self, lambda: (f"QWidget#refTop {{ background: {C.CHROME};"
             " border-bottom: 1px solid #101010; }"
             f"QWidget#refBottom {{ background: {C.CHROME};"
-            " border-top: 1px solid #101010; }")
+            " border-top: 1px solid #101010; }"))
         self._install_shortcuts()
         # 点窗口里的任何地方（按钮 / 标题栏 / 图片区）都算「切到参考图」。
         # 只靠窗口自己的 mousePressEvent 收不到按钮上的点击，所以挂应用级过滤器。
@@ -211,17 +210,15 @@ class ReferenceWindow(QWidget):
             b.setIcon(icons.icon(icon_name, C.ICON, 14))
         if text:
             b.setText(text)
-            b.setStyleSheet(
-                "QToolButton { border: none; background: transparent; border-radius: 3px;"
+            bind_style(b, lambda: ("QToolButton { border: none; background: transparent; border-radius: 3px;"
                 f" color: {C.TEXT_DIM}; font-size: 15px; }}"
                 f"QToolButton:hover {{ background: {C.HOVER}; color: {C.TEXT}; }}"
-                f"QToolButton:pressed {{ background: {C.PRESSED}; }}")
+                f"QToolButton:pressed {{ background: {C.PRESSED}; }}"))
         else:
-            b.setStyleSheet(
-                "QToolButton { border: none; background: transparent; border-radius: 3px; }"
+            bind_style(b, lambda: ("QToolButton { border: none; background: transparent; border-radius: 3px; }"
                 f"QToolButton:hover {{ background: {C.HOVER}; }}"
                 f"QToolButton:pressed {{ background: {C.PRESSED}; }}"
-                f"QToolButton:checked {{ background: {C.ACCENT}; }}")
+                f"QToolButton:checked {{ background: {C.ACCENT}; }}"))
         b.setToolTip(BTN_TIPS.get(key, ""))
         b.setCursor(Qt.PointingHandCursor)
         self.buttons[key] = b
@@ -240,8 +237,7 @@ class ReferenceWindow(QWidget):
         tl.setContentsMargins(9, 0, 5, 0)
         tl.setSpacing(2)
         self.title_label = QLabel("参考图", self.title_bar)
-        self.title_label.setStyleSheet(
-            f"color: {C.TEXT_DIM}; font-size: 11px; background: transparent;")
+        bind_style(self.title_label, lambda: (f"color: {C.TEXT_DIM}; font-size: 11px; background: transparent;"))
         tl.addWidget(self.title_label)
         tl.addStretch(1)
 
@@ -257,10 +253,9 @@ class ReferenceWindow(QWidget):
         self.b_lock.clicked.connect(self.toggle_lock)
         # 锁定按钮不铺蓝色选中底：状态靠图标本身表达（红色上锁 / 灰色开锁），
         # 和左侧图层面板里那个锁保持一致的读法
-        self.b_lock.setStyleSheet(
-            "QToolButton { border: none; background: transparent; border-radius: 3px; }"
+        bind_style(self.b_lock, lambda: ("QToolButton { border: none; background: transparent; border-radius: 3px; }"
             f"QToolButton:hover {{ background: {C.HOVER}; }}"
-            f"QToolButton:pressed {{ background: {C.PRESSED}; }}")
+            f"QToolButton:pressed {{ background: {C.PRESSED}; }}"))
         b_close = self._mk_btn("close", None, "×")
         b_close.clicked.connect(self.close)
         for b in (b_load, b_clear, b_fit, self.b_flip, self.b_lock, b_close):
@@ -279,7 +274,7 @@ class ReferenceWindow(QWidget):
         bl.setContentsMargins(9, 0, 4, 0)
         bl.setSpacing(6)
         lbl = QLabel("透明度", self.bottom)
-        lbl.setStyleSheet(f"color: {C.TEXT_DIM}; font-size: 11px; background: transparent;")
+        bind_style(lbl, lambda: (f"color: {C.TEXT_DIM}; font-size: 11px; background: transparent;"))
         bl.addWidget(lbl)
         self.alpha_slider = NoWheelSlider(Qt.Horizontal, self.bottom)
         self.alpha_slider.setRange(5, 100)
@@ -293,12 +288,10 @@ class ReferenceWindow(QWidget):
         bl.addWidget(self.alpha_slider, 1)
         self.alpha_label = QLabel("100%", self.bottom)
         self.alpha_label.setFixedWidth(34)
-        self.alpha_label.setStyleSheet(
-            f"color: {C.TEXT}; font-size: 11px; background: transparent;")
+        bind_style(self.alpha_label, lambda: (f"color: {C.TEXT}; font-size: 11px; background: transparent;"))
         bl.addWidget(self.alpha_label)
         self.zoom_label = QLabel("", self.bottom)
-        self.zoom_label.setStyleSheet(
-            f"color: {C.TEXT_FAINT}; font-size: 10px; background: transparent;")
+        bind_style(self.zoom_label, lambda: (f"color: {C.TEXT_FAINT}; font-size: 10px; background: transparent;"))
         # 读数再长也不许把右下角的缩放手柄挤出去
         self.zoom_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.zoom_label.setToolTip(

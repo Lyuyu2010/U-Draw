@@ -3,8 +3,8 @@
 
   ① extract_selection_pixels 只抠选区内、保留抗锯齿
   ② **剪切 Ctrl+X**：内容从原层拿走，放进新图层，可马上拖动
-  ③ **复制 Ctrl+C**：保留原内容，直接生成新图层（不再是剪贴板两步）
-  ④ **复制为新图层 Ctrl+Shift+J**：同上但不切工具
+  ③ **复制 Ctrl+C**：当前层生成可拖动的副本并写入剪贴板
+  ④ **移到新层 Ctrl+Shift+J**：原位移入新层，保留当前工具和剪贴板
   ⑤ 没有选区时三个动作都作用于**整层**，不能「点了没反应」
   ⑥ 选项栏要有可视化按钮（不是只藏在菜单里）
   ⑦ 图层锁定时给提示，不动数据
@@ -69,7 +69,7 @@ def key(k, mods=Qt.NoModifier):
 labels = {b.text() for b in win.findChildren(QToolButton) if b.text()}
 check("选项栏有「剪切」按钮", "剪切" in labels, sorted(labels))
 check("选项栏有「复制」按钮", "复制" in labels)
-check("选项栏有「复制为新层」按钮", "复制为新层" in labels)
+check("选项栏有「移到新层」按钮", "移到新层" in labels)
 menu_items = [a.text() for a in win.menus[1].actions() if a.text()]
 check("菜单里不再有「剪切选区为新图层」",
       not any("剪切选区为新图层" in t for t in menu_items), menu_items)
@@ -142,14 +142,15 @@ check("选区跟着内容一起平移",
 c.commit_float()
 app.processEvents()
 check("落地不新建图层", len(doc.layers) == n0, len(doc.layers))
-check("新位置出现了副本",
-      src.image.pixelColor(int(moved.x()) + 10, int(moved.y()) + 10) == RED,
-      src.image.pixelColor(int(moved.x()) + 10, int(moved.y()) + 10).name())
+# 采样副本内部，避开会随缩放和 Qt 亚像素舍入移动的单像素边界。
+sample = (moved + QPointF(25, 25)).toPoint()
+check("新位置出现了副本", src.image.pixelColor(sample) == RED,
+      src.image.pixelColor(sample).name())
 check("原位置像素还在（复制不是剪切）", src.image.pixelColor(70, 60) == before_red)
 win.undo()
 app.processEvents()
 check("撤销一次把副本收回",
-      src.image.pixelColor(int(moved.x()) + 10, int(moved.y()) + 10).alpha() == 0)
+      src.image.pixelColor(sample).alpha() == 0)
 check("撤销后原内容还在", src.image.pixelColor(70, 60) == before_red)
 
 # Esc 取消浮动：什么都不该写进图层，选区也要回到这次复制之前的位置
@@ -187,15 +188,18 @@ check("切图层后复制取的是当前层的内容",
 c.cancel_float()
 app.processEvents()
 
-# ---------------------------------------------------------------- 复制为新图层
+# ---------------------------------------------------------------- 移到新层
 win.rail.select("brush")          # 换回画笔，验证这个动作**不切工具**
 app.processEvents()
 n0 = len(doc.layers)
+saved_clipboard = QApplication.clipboard().image()
 key(Qt.Key_J, Qt.ControlModifier | Qt.ShiftModifier)
 check("Ctrl+Shift+J 生成新图层", len(doc.layers) == n0 + 1, f"{n0}->{len(doc.layers)}")
 check("新图层有内容", doc.layers[doc.active].image.pixelColor(70, 60) == RED)
-check("原层不受影响", src.image.pixelColor(70, 60) == before_red)
-check("复制为新图层不切工具", win.current_tool == "brush", win.current_tool)
+check("移到新层清除源层的选区内容", src.image.pixelColor(70, 60).alpha() == 0)
+check("移到新层保留源层选区外的像素", src.image.pixelColor(160, 110) == BLUE)
+check("移到新层保留剪贴板", QApplication.clipboard().image() == saved_clipboard)
+check("移到新层保留当前工具", win.current_tool == "brush", win.current_tool)
 win.undo()
 app.processEvents()
 
@@ -216,6 +220,14 @@ check("整层剪切后源层空了", src.image.pixelColor(70, 60).alpha() == 0)
 win.undo()
 app.processEvents()
 check("整层剪切一次撤销就回来", src.image.pixelColor(70, 60) == before_red)
+
+n0 = len(doc.layers)
+key(Qt.Key_J, Qt.ControlModifier | Qt.ShiftModifier)
+check("没选区时可移动整层", len(doc.layers) == n0 + 1
+      and src.image.pixelColor(160, 110).alpha() == 0
+      and doc.layer.image.pixelColor(160, 110) == BLUE)
+win.undo()
+check("撤销整层移到新层恢复原层", len(doc.layers) == n0 and src.image.pixelColor(160, 110) == BLUE)
 
 # ---------------------------------------------------------------- 锁定图层
 select_rect(40, 30, 80, 70)
@@ -282,8 +294,8 @@ c._sel_path = QPainterPath()
 c._sel_path.addRect(QRectF(40, 30, 80, 70))
 c._commit_selection()
 app.processEvents()
-check("圈选区时记住了来源层", win._sel_layer is base,
-      None if win._sel_layer is None else win._sel_layer.name)
+check("圈选区时记住了来源层", doc.selection_layer is base,
+      None if doc.selection_layer is None else doc.selection_layer.name)
 
 win.layers_panel.select(doc.layers.index(dst))
 app.processEvents()

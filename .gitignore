@@ -40,3 +40,9 @@ desktop.ini
 
 # ---- 用户数据 ----
 *.pcdraw
+*.ud
+*.backups/
+.udraw-*.tmp
+
+# ---- Rust ----
+/target/

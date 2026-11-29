@@ -5,17 +5,22 @@
   · 拖标签 = 只负责「拖出成独立窗口」，不再负责合并
   · 合并统一走「拖白色系统标题栏靠近对方标签条」，主窗口 ↔ 独立窗口双向都行
 """
-import os, sys, time
+import os, sys, tempfile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-sys.path.insert(0, r"C:\Users\20688\Desktop\U Draw Project files\app")
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QColor, QMouseEvent
-from PySide6.QtCore import QPoint, QPointF, QEvent, Qt
+from PySide6.QtCore import QPoint, QPointF, QEvent, QSettings, Qt
+from PySide6.QtTest import QTest
 
 app = QApplication([])
 from main_window import MainWindow, DocStrip
 import main_window as mw
+import brushes
+
+scratch = tempfile.TemporaryDirectory()
+MainWindow._qsettings = lambda self: QSettings(os.path.join(scratch.name, "tabs.ini"), QSettings.IniFormat)
+brushes.user_file = lambda: os.path.join(scratch.name, "brushes.json")
 
 ok = True
 
@@ -74,21 +79,22 @@ check("新窗口只有一个文档", sub is not None and len(sub.docs) == 1)
 check("新窗口标记成 secondary", sub is not None and sub._secondary)
 check("源窗口只剩一个文档", len(win.docs) == 1, f"{len(win.docs)}")
 
-# 4. 拖标签不再负责合并：落在别的窗口上也只会「拖出」
+# 4. 同一标签条内松手只切换；画布内松手可以从独立窗口继续拖出。
 if sub is not None:
-    n_other = len(win.docs)
-    n_self = len(sub.docs)
-    pt = QPoint(20, 720)
-    sub._on_tab_drag_ended(0, pt, False)
+    tab = sub.strip._tab_rects()[0].center()
+    QTest.mousePress(sub.strip, Qt.LeftButton, pos=tab)
+    QTest.mouseMove(sub.strip, tab + QPoint(24, 0))
+    QTest.mouseRelease(sub.strip, Qt.LeftButton, pos=tab + QPoint(24, 0))
+    check("标签栏内松手保留原窗口", find_win(doc2, exclude=win) is sub)
+    canvas_point = QPoint(tab.x(), sub.strip.height() + 90)
+    QTest.mousePress(sub.strip, Qt.LeftButton, pos=tab)
+    QTest.mouseMove(sub.strip, canvas_point)
+    QTest.mouseRelease(sub.strip, Qt.LeftButton, pos=canvas_point)
     app.processEvents()
-    check("拖标签落在别的窗口上不会合并（只做拖出）",
-          len(win.docs) == n_other, f"主窗口 {len(win.docs)} 个文档")
-
-# 5. 独立窗口内部松手：不动作
-if sub is not None:
-    n_self = len(sub.docs)
-    sub._on_tab_drag_ended(0, sub.frameGeometry().center(), True)
-    check("独立窗口内部松手不动作", len(sub.docs) == n_self, f"{len(sub.docs)}")
+    detached = find_win(doc2, exclude=win)
+    check("独立窗口中拖到自身画布松手也能分离",
+          detached is not None and detached is not sub and detached.isVisible())
+    sub = detached
 
 # 6. 拖动时有实时预览（缩略图 + 名字）
 win.strip.set_tabs([{"title": "甲"}, {"title": "乙"}], 0)
@@ -136,16 +142,16 @@ if sub is not None:
     app.processEvents()
     check("松开标题栏后合并回主窗口", doc2 in win.docs, f"主窗口 {len(win.docs)} 个文档")
     check("合并后框消失", win.strip.drop_hint is False)
-    check("独立窗口已关闭", not sub.isVisible())
+    check("独立窗口已关闭", find_win(doc2, exclude=win) is None)
 
 # 8. 标题栏停靠：主窗口 → 独立窗口（双向）
 win._switch_doc(0)
-win.canvas.zoom = 2.5
-win.canvas.ox, win.canvas.oy = -300.0, -220.0
+win.canvas.set_zoom(2.5)
+win.canvas.set_view_angle(30)
+win.canvas.pan_view(QPointF(-65, 80))
 win._save_view()
 z0 = win.canvas.zoom
-c0 = ((win.canvas.width() / 2 - win.canvas.ox) / z0,
-      (win.canvas.height() / 2 - win.canvas.oy) / z0)
+c0 = win.canvas.screen_to_doc(win.canvas.view_center())
 m3 = win.docs[0]
 win._tear_off_here(0)
 app.processEvents()
@@ -153,10 +159,9 @@ sub3 = find_win(m3, exclude=win)
 check("准备：拖出一个独立窗口", sub3 is not None)
 if sub3 is not None:
     check("拖出后缩放不变", abs(sub3.canvas.zoom - z0) < 0.01, f"{sub3.canvas.zoom}")
-    c3 = ((sub3.canvas.width() / 2 - sub3.canvas.ox) / sub3.canvas.zoom,
-          (sub3.canvas.height() / 2 - sub3.canvas.oy) / sub3.canvas.zoom)
-    check("拖出后看的还是同一块", abs(c3[0] - c0[0]) < 2 and abs(c3[1] - c0[1]) < 2,
-          f"{c0} -> {c3}")
+    c3 = sub3.canvas.screen_to_doc(sub3.canvas.view_center())
+    check("拖出后看的还是同一块", (c3 - c0).manhattanLength() < 2, f"{c0} -> {c3}")
+    check("拖出后保留视图旋转", sub3.canvas.view_angle == 30)
     # 主窗口的标题栏压到独立窗口的标签条上
     sub_g = sub3.strip.mapToGlobal(QPoint(0, 0))
     win.move(sub_g.x() + 40, sub_g.y() - 6)
@@ -169,3 +174,5 @@ if sub3 is not None:
     check("主窗口也能合并进独立窗口", m3 in sub3.docs, f"独立窗口 {len(sub3.docs)} 个文档")
 
 print("\n结果:", "全部通过" if ok else "有失败项")
+
+sys.exit(0 if ok else 1)

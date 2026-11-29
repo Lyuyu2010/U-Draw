@@ -9,6 +9,7 @@ Enter = 换行；Esc / Ctrl+Enter / 点画布别处 / 切工具 = 落字到图�
 from html import escape as html_escape
 import re
 
+from theme import bind_style
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QFontMetricsF, QPainter, QPen,
                            QTextBlockFormat, QTextCharFormat, QTextCursor,
@@ -67,9 +68,8 @@ class TextOverlay(QTextEdit):
         self.setLineWrapMode(QTextEdit.NoWrap)
         self.setAcceptRichText(False)
         # 虚线框用样式表画：viewport 是子控件，自己在 paintEvent 里画边框会被盖掉
-        self.setStyleSheet(
-            "QTextEdit { background: transparent; border: 1px dashed "
-            "rgba(255,255,255,150); }")
+        bind_style(self, lambda: ("QTextEdit { background: transparent; border: 1px dashed "
+            "rgba(255,255,255,150); }"))
         self.document().setDocumentMargin(0)
         opt = QTextOption()
         opt.setWrapMode(QTextOption.NoWrap)
@@ -103,12 +103,11 @@ class TextOverlay(QTextEdit):
         # 它们会盖掉 setFont() 和调色板，结果框里的字永远是 12px 的灰字
         # （就是「字体 / 颜色都没有实时预览」）。控件自己的样式表优先级更高，
         # 所以 family、字号、颜色都在这里写死。
-        self.setStyleSheet(
-            "QTextEdit { background: transparent; border: 1px dashed "
+        bind_style(self, lambda max=max, round=round: ("QTextEdit { background: transparent; border: 1px dashed "
             "rgba(255,255,255,150);"
             f' font-family: "{self._family}";'
             f" font-size: {max(1, int(round(self._px * self._zoom)))}px;"
-            f" color: {self._color.name()}; }}")
+            f" color: {self._color.name()}; }}"), False)
 
     def _apply_font(self):
         f = self._font()

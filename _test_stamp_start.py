@@ -44,7 +44,7 @@ def dab_positions(brush, moves):
     return pts
 
 
-found = [b for b in brushes.DEFAULTS if b.name in NAMES]
+found = [b for b in brushes.BUILTIN.values() if b.name in NAMES]
 print("参与测试的印章笔刷:", [b.name for b in found])
 
 for b in found:

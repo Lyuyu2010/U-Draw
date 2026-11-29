@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""2.15.15 回归：单击选中/再单击取消、文字参与多选、文字建组、组选中含文字。"""
+"""图层选择、文字参与多选、文字建组、组选中含文字的回归测试。"""
 import os, sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-sys.path.insert(0, r"C:\Users\20688\Desktop\U Draw Project files\app")
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QColor
@@ -41,20 +40,22 @@ def rows(p, kind=None):
     return out
 
 
-# 1. 图层：单击选中，再单击取消（先点一个「不是当前选中」的层）
+# 1. 图层：重复单击保持选中，Ctrl+单击取消。
 d, p = make()
 p.select(1)
 check("单击图层 = 选中", p.selected == {1}, f"{sorted(p.selected)}")
 p.select(1)
-check("再单击同一图层 = 取消", p.selected == set(), f"{sorted(p.selected)}")
-p.select(1)
-check("第三次单击又选中", p.selected == {1})
+check("再单击同一图层保持选中", p.selected == {1}, f"{sorted(p.selected)}")
+p.select(1, Qt.ControlModifier)
+check("Ctrl+单击取消选中", not p.selected)
 
 # 2. 背景层也能点选 / 取消
 p.select(0)
 check("背景层也能单击选中", p.selected == {0})
 p.select(0)
-check("背景层再单击取消", p.selected == set())
+check("背景层再单击保持选中", p.selected == {0})
+p.select(0, Qt.ControlModifier)
+check("Ctrl+单击取消选中背景层", not p.selected)
 
 # 3. Ctrl 多选仍然正常
 p.select(1)
@@ -131,7 +132,7 @@ check("组第三次单击：又整组选中", p.selected == {1} and p.selected_t
 d, p = make()
 n0 = len(d.layers)
 p.select(1)
-p.select(1)                     # 取消
+p.select(1, Qt.ControlModifier)
 check("取消选中后 selected 为空", not p.selected)
 check("取消选中时删除入口返回 False（交给上层提示，不删）",
       p.remove_selection() is False and len(d.layers) == n0)

@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel,
                                QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
-from theme import C
+from theme import C, bind_style
 
 # kind → (符号, 底色)
 _KINDS = {
@@ -29,9 +29,8 @@ class _Badge(QLabel):
         self.setText(sym)
         self.setFixedSize(32, 32)
         self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet(
-            f"background: {color}; color: #FFFFFF; border-radius: 16px;"
-            "font-size: 17px; font-weight: 600;")
+        bind_style(self, lambda color=color: (f"background: {color}; color: #FFFFFF; border-radius: 16px;"
+            "font-size: 17px; font-weight: 600;"))
 
 
 class MessageDialog(QDialog):
@@ -44,7 +43,7 @@ class MessageDialog(QDialog):
         self.setWindowTitle(title)
         self.setModal(True)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
-        self.setStyleSheet(f"QDialog {{ background: {C.DOCK}; }}")
+        bind_style(self, lambda: (f"QDialog {{ background: {C.DOCK}; }}"))
         self.setFixedWidth(width)
         self.result_key = None
         self._cancel_key = None
@@ -62,18 +61,17 @@ class MessageDialog(QDialog):
         lab.setWordWrap(True)
         lab.setTextFormat(Qt.RichText if rich else Qt.PlainText)
         lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        lab.setStyleSheet(
-            f"color: {C.TEXT}; font-size: 13px; line-height: 165%;"
-            f"background: transparent;")
+        bind_style(lab, lambda: (f"color: {C.TEXT}; font-size: 13px; line-height: 165%;"
+            f"background: transparent;"))
 
         if scroll:
             area = QScrollArea()
             area.setWidgetResizable(True)
             area.setFrameShape(QScrollArea.NoFrame)
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            bind_style(area, lambda: ("QScrollArea { background: transparent; border: none; }"))
             host = QWidget()
-            host.setStyleSheet("background: transparent;")
+            bind_style(host, lambda: ("background: transparent;"))
             hl = QVBoxLayout(host)
             hl.setContentsMargins(0, 0, 6, 0)
             hl.addWidget(lab)
@@ -105,16 +103,14 @@ class MessageDialog(QDialog):
             if role == "primary":
                 b.setObjectName("primary")
             elif role == "danger":
-                b.setStyleSheet(
-                    f"QPushButton {{ background: {C.DANGER}; color: #FFFFFF;"
+                bind_style(b, lambda: (f"QPushButton {{ background: {C.DANGER}; color: #FFFFFF;"
                     "border: 1px solid #C74A50; border-radius: 3px; padding: 0 12px; }"
-                    "QPushButton:hover { background: #F06B72; }")
+                    "QPushButton:hover { background: #F06B72; }"))
             else:
-                b.setStyleSheet(
-                    f"QPushButton {{ background: {C.FIELD}; color: {C.TEXT};"
+                bind_style(b, lambda: (f"QPushButton {{ background: {C.FIELD}; color: {C.TEXT};"
                     f"border: 1px solid {C.FIELD_BORDER}; border-radius: 3px;"
                     "padding: 0 12px; }"
-                    f"QPushButton:hover {{ background: {C.HOVER}; }}")
+                    f"QPushButton:hover {{ background: {C.HOVER}; }}"))
             if key in ("cancel", "close"):
                 self._cancel_key = key
             b.clicked.connect(lambda _=False, k=key: self._done(k))

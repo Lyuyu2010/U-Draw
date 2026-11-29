@@ -9,15 +9,17 @@
 """
 
 import base64
+from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout,
                                QLabel, QPushButton, QToolButton, QVBoxLayout,
                                QWidget)
 
+import dialogs
 import icons
-from theme import C
+from theme import C, bind_style
 
 # 文案里反复出现的数字放一处，改版本号只改 main_window.APP_VERSION
 CREATOR = "宇"
@@ -48,12 +50,12 @@ class _Row(QWidget):
 
         k = QLabel(name)
         k.setFixedWidth(64)
-        k.setStyleSheet(f"color: {C.TEXT_FAINT}; font-size: 12px;")
+        bind_style(k, lambda: (f"color: {C.TEXT_FAINT}; font-size: 12px;"))
         v = QLabel(value)
-        v.setStyleSheet(f"color: {C.TEXT}; font-size: 12px;")
+        bind_style(v, lambda: (f"color: {C.TEXT}; font-size: 12px;"))
         v.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.hint = QLabel("")
-        self.hint.setStyleSheet(f"color: {C.ACCENT}; font-size: 11px;")
+        bind_style(self.hint, lambda: (f"color: {C.ACCENT}; font-size: 11px;"))
         self.hint.setFixedWidth(42)
 
         btn = QToolButton()
@@ -62,9 +64,8 @@ class _Row(QWidget):
         btn.setFixedSize(20, 20)
         btn.setCursor(Qt.PointingHandCursor)
         btn.setToolTip(f"复制：{value}")
-        btn.setStyleSheet(
-            "QToolButton { border: none; background: transparent; border-radius: 3px; }"
-            f"QToolButton:hover {{ background: {C.HOVER}; }}")
+        bind_style(btn, lambda: ("QToolButton { border: none; background: transparent; border-radius: 3px; }"
+            f"QToolButton:hover {{ background: {C.HOVER}; }}"))
         btn.clicked.connect(lambda: self._copy(value))
 
         lay.addWidget(k)
@@ -91,10 +92,10 @@ class _Bullet(QWidget):
         dot = QLabel("·")
         dot.setFixedSize(6, 17)
         dot.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
-        dot.setStyleSheet(f"color: {C.TEXT_FAINT}; font-size: 12px;")
+        bind_style(dot, lambda: (f"color: {C.TEXT_FAINT}; font-size: 12px;"))
         lab = QLabel(text)
         lab.setWordWrap(True)
-        lab.setStyleSheet(f"color: {C.TEXT_DIM}; font-size: 12px; line-height: 150%;")
+        bind_style(lab, lambda: (f"color: {C.TEXT_DIM}; font-size: 12px; line-height: 150%;"))
         lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(dot, 0, Qt.AlignTop)
         lay.addWidget(lab, 1)
@@ -103,25 +104,23 @@ class _Bullet(QWidget):
 def _para(text: str, color: str = None, size: int = 12, bold: bool = False) -> QLabel:
     lab = QLabel(text)
     lab.setWordWrap(True)
-    lab.setStyleSheet(
-        f"color: {color or C.TEXT_DIM}; font-size: {size}px;"
-        f"line-height: 158%; font-weight: {'600' if bold else '400'};")
+    bind_style(lab, lambda bold=bold, color=color, size=size: (f"color: {color or C.TEXT_DIM}; font-size: {size}px;"
+        f"line-height: 158%; font-weight: {'600' if bold else '400'};"))
     lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
     return lab
 
 
 def _section(title: str) -> QLabel:
     lab = QLabel(title)
-    lab.setStyleSheet(
-        f"color: {C.TEXT_FAINT}; font-size: 11px; letter-spacing: 1.2px;"
-        "padding-top: 2px;")
+    bind_style(lab, lambda: (f"color: {C.TEXT_FAINT}; font-size: 11px; letter-spacing: 1.2px;"
+        "padding-top: 2px;"))
     return lab
 
 
 def _divider() -> QFrame:
     line = QFrame()
     line.setFixedHeight(1)
-    line.setStyleSheet(f"background: {C.SEPARATOR}; border: none;")
+    bind_style(line, lambda: (f"background: {C.SEPARATOR}; border: none;"))
     return line
 
 
@@ -134,7 +133,7 @@ def _dialog_shell(dlg: QDialog, title: str, width: int):
     dlg.setWindowTitle(title)
     dlg.setModal(True)
     dlg.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
-    dlg.setStyleSheet(f"QDialog {{ background: {C.DOCK}; }}")
+    bind_style(dlg, lambda: (f"QDialog {{ background: {C.DOCK}; }}"))
     dlg.setFixedWidth(width)
 
 
@@ -162,9 +161,9 @@ def _head(dlg: QDialog, lay: QVBoxLayout, title: str, sub: str):
     col = QVBoxLayout()
     col.setSpacing(2)
     t = QLabel(title)
-    t.setStyleSheet(f"color: {C.TEXT}; font-size: 17px; font-weight: 600;")
+    bind_style(t, lambda: (f"color: {C.TEXT}; font-size: 17px; font-weight: 600;"))
     s = QLabel(sub)
-    s.setStyleSheet(f"color: {C.TEXT_FAINT}; font-size: 11px;")
+    bind_style(s, lambda: (f"color: {C.TEXT_FAINT}; font-size: 11px;"))
     col.addWidget(t)
     col.addWidget(s)
     row.addLayout(col, 1)
@@ -207,8 +206,8 @@ class AboutDialog(QDialog):
         _head(self, lay, app_name, f"版本 {version}　·　Windows 平台轻量级数字绘画软件")
 
         lay.addWidget(_para(
-            "面向手绘创作的桌面绘画软件。界面结构参照 Photoshop 的工具栏、选项栏与"
-            "面板布局，聚焦笔刷、图层、选区三类核心流程，不含修图、调色、滤镜等模块。"))
+            "U Draw 是面向手绘创作的独立开源桌面绘画软件，支持笔刷、图层、选区、"
+            "自由变换与像素画。"))
 
         lay.addWidget(_section("核心能力"))
         # 数量直接从笔刷库统计，避免文案和实际笔刷数对不上（以前写死 102，实际 133）
@@ -233,8 +232,8 @@ class AboutDialog(QDialog):
 
         lay.addWidget(_section("文件与运行环境"))
         env = [
-            "导入位图作描摹参考；导出 PNG / JPEG；工程文件 .pcdraw 完整保留图层与笔刷状态",
-            "Windows 10 / 11（64 位），单文件分发，无需额外运行库"
+            "支持导入 PSD、位图与参考图，导出 PNG / JPEG / PSD，.ud 工程保留图层和文字。",
+            "Windows 10 / 11（64 位），安装包内置运行库"
             "（Python 3.13 + Qt 6 / PySide6）",
         ]
         elist = QVBoxLayout()
@@ -248,9 +247,8 @@ class AboutDialog(QDialog):
         lay.addWidget(_section("作者"))
         card = QFrame()
         card.setObjectName("creatorCard")
-        card.setStyleSheet(
-            "QFrame#creatorCard { background: #262626; border: 1px solid #3A3A3A;"
-            " border-radius: 6px; }")
+        bind_style(card, lambda: ("QFrame#creatorCard { background: #262626; border: 1px solid #3A3A3A;"
+            " border-radius: 6px; }"))
         cl = QVBoxLayout(card)
         cl.setContentsMargins(14, 10, 12, 10)
         cl.setSpacing(6)
@@ -259,18 +257,20 @@ class AboutDialog(QDialog):
         cl.addWidget(_Row("哔哩哔哩", BILIBILI))
         lay.addWidget(card)
 
-        # 原软件声明：本软件是衍生作品，按 MIT / Apache-2.0 的要求把出处写在明面上
         lay.addWidget(_section("开源声明"))
-        lay.addWidget(_para(
-            "衍生于 <b>PhotoCraft 0.12.0</b>（ArtCraft 开源发布的 Photoshop 复刻，"
-            "MIT / Apache-2.0 双许可，getartcraft.com/apps/photocraft）。界面结构与 "
-            "Pro (Dark) 配色沿用原项目，绘制内核以 Python + Qt 重新实现；"
-            "原项目名称与商标归 ArtCraft 所有，与本软件无隶属关系。",
-            color=C.TEXT_FAINT, size=11))
+        notice = _para(
+            f"U Draw 由 {CREATOR} 独立开发，程序源码按 <b>MIT 许可证</b>公开。"
+            "第三方运行库和内置字体适用各自的许可证。"
+            '<br/><a href="https://github.com/Lyuyu2010/U-Draw">查看源码</a>　'
+            '<a href="licenses">查看许可与第三方组件</a>',
+            color=C.TEXT_DIM, size=11)
+        notice.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        notice.linkActivated.connect(self._open_notice)
+        lay.addWidget(notice)
 
         bottom = QHBoxLayout()
-        cr = QLabel(f"© 2026 {CREATOR}　保留所有权利")
-        cr.setStyleSheet(f"color: {C.TEXT_FAINT}; font-size: 11px;")
+        cr = QLabel(f"© 2026 {CREATOR}　MIT License")
+        bind_style(cr, lambda: (f"color: {C.TEXT_FAINT}; font-size: 11px;"))
         bottom.addWidget(cr)
         bottom.addStretch(1)
         ok = QPushButton("关闭")
@@ -283,6 +283,18 @@ class AboutDialog(QDialog):
         _fit_height(self, lay)
         ok.setDefault(True)
         ok.setFocus()
+
+
+    def _open_notice(self, url):
+        if url != "licenses":
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl(url))
+            return
+        directory = Path(__file__).resolve().parent
+        notice = (directory / "THIRD-PARTY-NOTICES.md").read_text(encoding="utf-8")
+        license_text = (directory / "LICENSE").read_text(encoding="utf-8")
+        dialogs.tell(self, "开源许可与第三方组件", notice + "\n\n" + license_text,
+                     scroll=True, width=580)
 
 
 class SponsorDialog(QDialog):
@@ -348,7 +360,7 @@ class SponsorDialog(QDialog):
             pic.setToolTip(f"扫码赞助（{label}）")
         else:
             pic.setText("收款码缺失")
-            pic.setStyleSheet(f"color: {C.DANGER}; font-size: 11px;")
+            bind_style(pic, lambda: (f"color: {C.DANGER}; font-size: 11px;"))
         v.addWidget(pic, 0, Qt.AlignHCenter)
 
         row = QHBoxLayout()
@@ -356,9 +368,9 @@ class SponsorDialog(QDialog):
         row.addStretch(1)
         dot = QLabel()
         dot.setFixedSize(7, 7)
-        dot.setStyleSheet(f"background: {accent}; border-radius: 3px;")
+        bind_style(dot, lambda accent=accent: (f"background: {accent}; border-radius: 3px;"))
         name = QLabel(label)
-        name.setStyleSheet(f"color: {C.TEXT_DIM}; font-size: 12px;")
+        bind_style(name, lambda: (f"color: {C.TEXT_DIM}; font-size: 12px;"))
         row.addWidget(dot, 0, Qt.AlignVCenter)
         row.addWidget(name)
         row.addStretch(1)

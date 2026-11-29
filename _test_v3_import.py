@@ -28,7 +28,7 @@ win = MainWindow()
 win.show()
 app.processEvents()
 
-file_menu = [a.text() for a in win.menus[0].actions() if a.text()]
+file_menu = [a.text().partition("\t")[0] for a in win.menus[0].actions() if a.text()]
 check("文件菜单里有「导入图片为图层…」", "导入图片为图层…" in file_menu, file_menu)
 check("原来的「打开图片」改成「打开图片为新文档…」",
       "打开图片为新文档…" in file_menu, file_menu)

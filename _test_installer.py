@@ -5,7 +5,6 @@
 快捷方式单独在临时目录里验证 _shortcut()。
 """
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -16,14 +15,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 
-def app_version() -> str:
-    """和 build_installer.py 同一个来源，避免版本号写死导致脚本过期。"""
-    src = open(os.path.join(HERE, "main_window.py"), encoding="utf-8").read()
-    m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', src)
-    return m.group(1) if m else "0.0.0"
+from preferences import APP_VERSION as VERSION
 
-
-VERSION = app_version()
 SETUP = os.path.join(ROOT, "U Draw Setup %s.exe" % VERSION)
 REG = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\UDraw"
 

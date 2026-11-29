@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""U Draw - 滤镜（三种：高斯模糊 / 像素化 / 黑白）
+"""U Draw - 滤镜（高斯模糊 / 像素化 / 黑白 / 线稿）
 
 约定：每个滤镜都是「输入 QImage，输出一张新的 QImage」，**不碰文档、不记撤销**。
 预览、选区裁剪、贴回、撤销都由主窗口负责 —— 这样滤镜本身可以单独测，
@@ -11,8 +11,6 @@
 颜色通道说明：QImage.Format_ARGB32 在小端机器内存里是 B,G,R,A，
 所以 `_to_arr` 取出来要换一次顺序，`_from_arr` 再换回去。
 """
-
-import math
 
 from PySide6.QtGui import QImage
 
@@ -67,35 +65,6 @@ def _box(arr, r: int):
     return (csum[k:, :, :] - csum[:-k, :, :]) / k
 
 
-def _box2(a, r: int):
-    """单通道方框模糊（给线稿用）。"""
-    if r < 1:
-        return a
-    k = 2 * r + 1
-    h, w = a.shape
-    pad = np.pad(a, ((0, 0), (r, r)), mode="edge")
-    cs = np.cumsum(pad, axis=1)
-    cs = np.concatenate([np.zeros((h, 1), dtype=cs.dtype), cs], axis=1)
-    t = (cs[:, k:] - cs[:, :-k]) / k
-    pad = np.pad(t, ((r, r), (0, 0)), mode="edge")
-    cs = np.cumsum(pad, axis=0)
-    cs = np.concatenate([np.zeros((1, w), dtype=cs.dtype), cs], axis=0)
-    return (cs[k:, :] - cs[:-k, :]) / k
-
-
-def _conv3(gray, kernel):
-    """3×3 卷积（边界延拓）。gray: (h,w)。"""
-    h, w = gray.shape
-    p = np.pad(gray, 1, mode="edge")
-    out = np.zeros_like(gray)
-    for dy in range(3):
-        for dx in range(3):
-            wgt = float(kernel[dy][dx])
-            if wgt:
-                out += p[dy:dy + h, dx:dx + w] * wgt
-    return out
-
-
 def _luma(arr):
     return arr[:, :, 0] * 0.299 + arr[:, :, 1] * 0.587 + arr[:, :, 2] * 0.114
 
@@ -108,7 +77,7 @@ def _to_gray(arr, v):
     return out
 
 
-# ---------------------------------------------------------------- 三个滤镜
+# ---------------------------------------------------------------- 滤镜
 def gaussian_blur(img: QImage, radius: int = 4) -> QImage:
     """高斯模糊：三次方框模糊近似（中心极限定理），够快也够像。"""
     arr = _to_arr(img)
@@ -141,6 +110,81 @@ def black_white(img: QImage, contrast: int = 100) -> QImage:
     return _from_arr(_to_gray(arr, v))
 
 
+def _line_blur(values, weights):
+    """用可分离的二项式核近似高斯，边缘延拓。"""
+    radius = len(weights) // 2
+    width = values.shape[1]
+    padded = np.pad(values, ((0, 0), (radius, radius)), mode="edge")
+    row = sum(w * padded[:, i:i + width] for i, w in enumerate(weights)) / sum(weights)
+    height = values.shape[0]
+    padded = np.pad(row, ((radius, radius), (0, 0)), mode="edge")
+    return sum(w * padded[i:i + height] for i, w in enumerate(weights)) / sum(weights)
+
+
+def _line_response(bgra):
+    alpha = bgra[..., 3].astype(np.float32)
+    luma = (bgra[..., 0] * np.float32(.114) + bgra[..., 1] * np.float32(.587)
+            + bgra[..., 2] * np.float32(.299))
+    # RGB 已预乘 alpha，在白纸上计算亮度，同时单独检测透明度的边。
+    white_luma = luma + (255.0 - alpha)
+    narrow = _line_blur(white_luma, (1, 2, 1))
+    broad = _line_blur(white_luma, (1, 6, 15, 20, 15, 6, 1))
+    dark = np.maximum((broad - narrow) * 1.2, (narrow - white_luma) * .64)
+
+    # 亮度接近但颜色不同的区域，靠色差补上轮廓。亮暗边只在线条暗侧取主要响应。
+    color_edge = np.zeros(alpha.shape, dtype=np.float32)
+    for ch in (0, 2):
+        chroma = bgra[..., ch] - luma
+        soft = _line_blur(chroma, (1, 2, 1))
+        np.maximum(color_edge, np.abs(chroma - soft), out=color_edge)
+    silhouette = alpha - _line_blur(alpha, (1, 4, 6, 4, 1))
+    return np.maximum(np.maximum(dark, color_edge * .62), silhouette * .65)
+
+
+def has_transparency(img: QImage) -> bool:
+    if not img.hasAlphaChannel():
+        return False
+    src = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    data = np.frombuffer(src.constBits(), dtype=np.uint8).reshape(src.height(), src.bytesPerLine())
+    alpha = data[:, 3:src.width() * 4:4]
+    return int(alpha.min()) != 255
+
+
+def line_art(img: QImage, strength: int = 60, *, paper=None) -> QImage:
+    """提取暗线和轮廓。实底用白纸，透明图层输出可叠加的黑线。"""
+    source = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    w, h = source.width(), source.height()
+    data = np.frombuffer(source.constBits(), dtype=np.uint8).reshape(h, source.bytesPerLine())
+    bgra = data[:, :w * 4].reshape(h, w, 4)
+    if paper is None:
+        paper = bool(np.all(bgra[..., 3] == 255))
+    output = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+    if output.isNull():
+        raise MemoryError("无法分配线稿图像")
+    pixels = np.frombuffer(output.bits(), dtype=np.uint8).reshape(h, output.bytesPerLine())
+    pixels = pixels[:, :w * 4].reshape(h, w, 4)
+    strength = max(1, min(100, int(strength))) / 100.0
+    threshold = 13.0 - 12.0 * strength
+    gain = 2.8 + 15.0 * strength
+    # 分块时留出与卷积半径匹配的邻域，大图的临时数组大小随块大小变化。
+    block, pad = 512, 3
+    for y in range(0, h, block):
+        bottom, top = min(h, y + block), max(0, y - pad)
+        for x in range(0, w, block):
+            right, left = min(w, x + block), max(0, x - pad)
+            vicinity = bgra[top:min(h, bottom + pad), left:min(w, right + pad)]
+            response = _line_response(vicinity)[y - top:bottom - top, x - left:right - left]
+            ink = np.clip((response - threshold) * gain + 0.5, 0, 255).astype(np.uint8)
+            dest = pixels[y:bottom, x:right]
+            if paper:
+                dest[..., :3] = (255 - ink)[..., None]
+                dest[..., 3] = 255
+            else:
+                dest[..., :3] = 0
+                dest[..., 3] = np.minimum(ink, bgra[y:bottom, x:right, 3])
+    return output
+
+
 # ---------------------------------------------------------------- 注册表
 # (key, 显示名, 函数, 参数定义)
 FILTERS = (
@@ -150,6 +194,8 @@ FILTERS = (
      (("size", "块大小", 2, 40, 10),)),
     ("bw", "黑白", black_white,
      (("contrast", "对比度", 30, 300, 100),)),
+    ("line_art", "线稿", line_art,
+     (("strength", "强度", 1, 100, 60),)),
 )
 
 _BY_KEY = {k: f for k, _n, f, _p in FILTERS}
@@ -190,7 +236,7 @@ def apply_filter(key: str, img: QImage, **params) -> QImage:
     if fn is None or img is None or img.isNull():
         return img
     kw = default_params(key)
-    for k, v in (params or {}).items():
-        if k in kw:
+    for k, v in params.items():
+        if k in kw or (key == "line_art" and k == "paper"):
             kw[k] = v
     return fn(img, **kw)

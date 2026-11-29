@@ -3,15 +3,17 @@
 from PySide6.QtCore import Qt, QRectF, QSize, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QVBoxLayout, QListWidget,
-    QListWidgetItem, QLabel, QLineEdit, QScrollArea, QWidget, QGridLayout, QPushButton)
+    QListWidgetItem, QLabel, QLineEdit, QScrollArea, QWidget, QGridLayout, QMenu, QPushButton)
 import brushes
 from brush_thumbs import thumb_pixmap
 from core import KIND_NAMES
-from theme import C
+from theme import C, bind_style
 
 
 class BrushCard(QWidget):
     chosen = Signal(int)
+    editing = Signal(int)
+    favorite = Signal(int)
     def __init__(self, index, brush, selected, parent=None):
         super().__init__(parent)
         self.index, self.brush, self.selected = index, brush, selected
@@ -41,24 +43,38 @@ class BrushCard(QWidget):
         if event.button() == Qt.LeftButton:
             self.chosen.emit(self.index)
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.editing.emit(self.index)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        edit = menu.addAction("编辑画笔…")
+        favorite = menu.addAction("切换常用收藏")
+        clicked = menu.exec(event.globalPos())
+        if clicked is edit:
+            self.editing.emit(self.index)
+        elif clicked is favorite:
+            self.favorite.emit(self.index)
+
 
 class BrushLibraryWindow(QDialog):
     """浏览不算使用；只有选笔或实际落笔更新 MRU。"""
     def __init__(self, panel, parent=None):
         super().__init__(parent)
         self.panel = panel
-        self.setWindowTitle("U Draw · 内置笔刷库")
+        self.setWindowTitle("U Draw · 笔刷库")
         self.setMinimumSize(820, 590)
         self.resize(1040, 720)
-        self.setStyleSheet(f"QDialog {{ background: {C.CARD}; color: {C.TEXT}; }}")
+        bind_style(self, lambda: (f"QDialog {{ background: {C.CARD}; color: {C.TEXT}; }}"))
         self.group = panel.bar.category_combo.currentData() if panel.bar else None
         self._refresh_queued = False
         self._cols = 0
         root = QVBoxLayout(self); root.setContentsMargins(20,16,20,16); root.setSpacing(12)
         title = QLabel("画笔库")
-        title.setStyleSheet(f"color: {C.TEXT}; font-size: 21px; font-weight: 600;")
+        bind_style(title, lambda: (f"color: {C.TEXT}; font-size: 21px; font-weight: 600;"))
         head = QHBoxLayout(); head.addWidget(title)
-        self.total = QLabel(); self.total.setStyleSheet(f"color: {C.TEXT_FAINT};")
+        self.total = QLabel(); bind_style(self.total, lambda: (f"color: {C.TEXT_FAINT};"))
         head.addWidget(self.total); head.addStretch()
         head.addWidget(QLabel("搜索"))
         self.search = QLineEdit(); self.search.setPlaceholderText("笔刷名称 / 材质 / 用途")
@@ -68,28 +84,27 @@ class BrushLibraryWindow(QDialog):
         head.addWidget(self.search); root.addLayout(head)
         body = QHBoxLayout(); body.setSpacing(14)
         self.categories = QListWidget(); self.categories.setFixedWidth(176)
-        self.categories.setStyleSheet(
-            f"QListWidget {{background: {C.FIELD}; color: {C.TEXT_DIM}; border: 1px solid {C.FIELD_BORDER}; border-radius: 7px; outline: 0;}}"
+        bind_style(self.categories, lambda: (f"QListWidget {{background: {C.FIELD}; color: {C.TEXT_DIM}; border: 1px solid {C.FIELD_BORDER}; border-radius: 7px; outline: 0;}}"
             f"QListWidget::item {{padding: 8px 10px; min-height: 21px;}}"
-            f"QListWidget::item:selected {{background: {C.PRESSED}; color: {C.TEXT}; border-left: 3px solid {C.ACCENT};}}")
+            f"QListWidget::item:selected {{background: {C.PRESSED}; color: {C.TEXT}; border-left: 3px solid {C.ACCENT};}}"))
         self.categories.currentItemChanged.connect(self._category_changed)
         body.addWidget(self.categories)
         right = QVBoxLayout(); right.setSpacing(8)
         row = QHBoxLayout()
-        self.heading = QLabel(); self.heading.setStyleSheet(f"color: {C.TEXT}; font-size: 14px; font-weight: 600;")
+        self.heading = QLabel(); bind_style(self.heading, lambda: (f"color: {C.TEXT}; font-size: 14px; font-weight: 600;"))
         row.addWidget(self.heading); row.addStretch()
-        self.detail = QLabel(); self.detail.setStyleSheet(f"color: {C.TEXT_FAINT};")
+        self.detail = QLabel(); bind_style(self.detail, lambda: (f"color: {C.TEXT_FAINT};"))
         row.addWidget(self.detail); right.addLayout(row)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet("QScrollArea {border: none; background: transparent;}")
+        bind_style(self.scroll, lambda: ("QScrollArea {border: none; background: transparent;}"))
         self.host = QWidget(); self.grid = QGridLayout(self.host)
         self.grid.setContentsMargins(0,0,6,0); self.grid.setSpacing(9)
         self.scroll.setWidget(self.host); right.addWidget(self.scroll,1)
         body.addLayout(right,1); root.addLayout(body,1)
         footer = QHBoxLayout()
-        note = QLabel("右键画笔加入常用 · 最近使用/常用重启保留 · 共 133 支")
-        note.setStyleSheet(f"color: {C.TEXT_FAINT}; font-size: 10px;")
+        note = QLabel("右键画笔加入常用 · 最近使用与常用会保存")
+        bind_style(note, lambda: (f"color: {C.TEXT_FAINT}; font-size: 10px;"))
         footer.addWidget(note); footer.addStretch()
         back = QPushButton("返回画布试笔"); back.setObjectName("primary"); back.clicked.connect(self.accept)
         footer.addWidget(back); root.addLayout(footer)
@@ -101,6 +116,8 @@ class BrushLibraryWindow(QDialog):
             items = self.panel.recent_presets()
         elif self.group == brushes.FAVORITE_GROUP:
             items = self.panel.favorite_presets()
+        elif self.group == brushes.BUILTIN_GROUP:
+            items = [(i,b) for i,b in enumerate(self.panel.presets) if brushes.builtin_origin(b) is not None]
         elif self.group == brushes.USER_GROUP:
             items = [(i,b) for i,b in enumerate(self.panel.presets) if brushes.builtin_origin(b) is None]
         else:
@@ -138,8 +155,12 @@ class BrushLibraryWindow(QDialog):
         self.refresh()
 
     def choose(self, index):
-        self.panel.select_index(index)
+        self.panel.select_for_paint(index)
         self.queue_refresh()
+
+    def edit(self, index):
+        self.accept()
+        self.panel.open_studio(index)
 
     def queue_refresh(self):
         if not self._refresh_queued:
@@ -151,6 +172,8 @@ class BrushLibraryWindow(QDialog):
         presets = list(enumerate(self.panel.presets))
         groups = [g for g in self.panel.groups() if g != brushes.USER_GROUP]
         entries = [("全部画笔", None, len(presets)),
+                   ("内置预设", brushes.BUILTIN_GROUP,
+                    sum(brushes.builtin_origin(b) is not None for _, b in presets)),
                    ("最近使用", brushes.RECENT_GROUP, len(self.panel.recent_presets())),
                    ("常用", brushes.FAVORITE_GROUP, len(self.panel.favorite_presets()))]
         entries += [(g,g,sum(b.group==g for _,b in presets)) for g in groups]
@@ -170,6 +193,8 @@ class BrushLibraryWindow(QDialog):
             heading = "最近使用"
         elif self.group == brushes.FAVORITE_GROUP:
             heading = "常用"
+        elif self.group == brushes.BUILTIN_GROUP:
+            heading = "内置预设"
         else:
             heading = self.group or "全部画笔"
         self.heading.setText(heading)
@@ -186,7 +211,10 @@ class BrushLibraryWindow(QDialog):
             self.grid.setRowStretch(row,0)
         for n,(index,b) in enumerate(items):
             card = BrushCard(index,b,index==self.panel.current)
-            card.chosen.connect(self.choose); self.grid.addWidget(card,n//cols,n%cols)
+            card.chosen.connect(self.choose)
+            card.editing.connect(self.edit)
+            card.favorite.connect(self.panel.toggle_favorite)
+            self.grid.addWidget(card,n//cols,n%cols)
             card.show()
         rows = (len(items)+cols-1)//cols
         if not items:
@@ -197,7 +225,7 @@ class BrushLibraryWindow(QDialog):
             else:
                 text = "没有匹配的笔刷，请更换分类或清除搜索。"
             empty = QLabel(text); empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet(f"color: {C.TEXT_FAINT}; padding: 36px;")
+            bind_style(empty, lambda: (f"color: {C.TEXT_FAINT}; padding: 36px;"))
             self.grid.addWidget(empty,0,0,1,cols); empty.show(); rows = 1
         self.grid.setRowStretch(rows,1)
         self.host.setMinimumHeight(rows*121)

@@ -2,6 +2,7 @@
 """程序笔尖与画布坐标纹理；不依赖 core，也不创建界面或读写设置。"""
 import math
 import random
+from functools import lru_cache
 
 from lazynp import np          # 惰性 numpy：启动时不需要它
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -11,12 +12,12 @@ KINDS = ("chisel", "rake", "graphite", "pastel", "wax", "dry_ink",
          "sponge", "salt", "bloom", "impasto", "knife", "fur", "grass_blade",
          "fern", "petal", "blossom", "rose", "snowflake", "rain", "feather",
          "heart", "hexagon", "chain", "lace", "stitch", "hatch", "crosshatch",
-         "stipple", "brick", "scales", "neon", "rainbow")
+         "stipple", "brick", "scales", "neon", "rainbow", "twin")
 KIND_NAMES = dict(zip(KINDS, (
     "凿头", "排齿", "石墨", "色粉", "蜡质", "枯墨", "海绵", "盐粒", "水渍晕花",
     "堆色", "刮刀", "弧形毛发", "尖草束", "蕨叶", "花瓣", "五瓣花", "卷层玫瑰",
     "六枝雪晶", "雨丝", "羽毛", "心形", "六边形", "链环", "蕾丝", "缝线",
-    "排线", "交叉排线", "点描", "砖纹", "鳞片", "霓虹", "彩虹")))
+    "排线", "交叉排线", "点描", "砖纹", "鳞片", "霓虹", "彩虹", "双线笔尖")))
 RANDOM_TEXTURES = ("graphite", "pastel", "wax", "dry_ink", "sponge", "salt",
                    "bloom", "impasto", "knife", "fur", "grass_blade", "rain")
 PATTERN_KINDS = ("hatch", "crosshatch", "stipple", "brick", "scales")
@@ -101,6 +102,9 @@ def make_stamp(kind, d, hard, color, variant):
     if kind == "chisel":
         _polygon(p, [(-0.91, -0.42), (0.65, -0.42), (0.93, 0.38), (-0.65, 0.38)], color)
         _line(p, _col(color, 0.65, 130), w * 2, -0.76, -0.2, 0.70, -0.2)
+    elif kind == "twin":
+        for y in (-0.58, 0.58):
+            _soft_disc(p, 0.0, y, 0.30, color, hard)
     elif kind == "rake":
         for i in range(7):
             x = -0.78 + i * 0.26
@@ -433,22 +437,29 @@ def _pattern_alpha_raw(kind, x, y, scale):
     return (np.clip(a, 0, 1) * 255).astype(np.uint8)
 
 
+_PATTERN_TILE = 128
+
+
+@lru_cache(maxsize=256)
+def _pattern_tile(kind, scale, left, top):
+    """同一画布坐标的遮罩可跨笔点复用，256 块约 16 MiB。"""
+    n = _PATTERN_TILE
+    x = np.arange(left, left + n, dtype=np.float32)[None, :]
+    y = np.arange(top, top + n, dtype=np.float32)[:, None]
+    samples = 2 if kind in PATTERN_KINDS else 1
+    alpha = pattern_alpha(kind, x, y, scale, samples)
+    buf = np.empty((n, n, 4), dtype=np.uint8)
+    buf[:] = alpha[..., None]
+    return QImage(buf.data, n, n, n * 4, FORMAT).copy()
+
+
 def apply_pattern(patch, rect, kind, scale):
-    """分条生成 DestinationIn 遮罩，临时数组受 256 行预算约束。"""
+    """按文档坐标裁取纹理。轻扫或径向运笔时，各圈不用重算相同像素。"""
+    n = _PATTERN_TILE
     q = QPainter(patch)
     q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-    for top in range(0, patch.height(), 256):
-        h = min(256, patch.height() - top)
-        y = np.arange(rect.top() + top, rect.top() + top + h, dtype=np.float32)[:, None]
-        for left in range(0, patch.width(), 512):
-            w = min(512, patch.width() - left)
-            x = np.arange(rect.left() + left, rect.left() + left + w, dtype=np.float32)[None, :]
-            # 斜线、砖缝、鱼鳞这类 1px 边缘图案做 2x2 子采样；
-            # 颗粒/纹理类保持单采样，避免拖慢大笔触。
-            samples = 2 if kind in ("hatch", "crosshatch", "brick", "scales", "stipple") else 1
-            a = pattern_alpha(kind, x, y, scale, samples)
-            buf = np.empty((h, w, 4), dtype=np.uint8)
-            buf[:] = a[..., None]
-            mask = QImage(buf.data, w, h, w * 4, FORMAT)
-            q.drawImage(left, top, mask)
+    for top in range(rect.top() // n * n, rect.top() + patch.height(), n):
+        for left in range(rect.left() // n * n, rect.left() + patch.width(), n):
+            mask = _pattern_tile(kind, scale, left, top)
+            q.drawImage(left - rect.left(), top - rect.top(), mask)
     q.end()

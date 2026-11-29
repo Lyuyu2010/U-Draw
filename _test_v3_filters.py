@@ -55,9 +55,9 @@ def edge_img(w=60, h=40):
 src = edge_img()
 
 # ---------------------------------------------------------------- 滤镜表
-check("正好三种滤镜", len(filters.FILTERS) == 3, len(filters.FILTERS))
+check("正好四种滤镜", len(filters.FILTERS) == 4, len(filters.FILTERS))
 names = [n for _k, n, _f, _p in filters.FILTERS]
-check("名字对得上", names == ["高斯模糊", "像素化", "黑白"], names)
+check("名字对得上", names == ["高斯模糊", "像素化", "黑白", "线稿"], names)
 check("每个滤镜都有参数定义",
       all(len(filters.params_for(k)) >= 1 for k, _n, _f, _p in filters.FILTERS))
 
@@ -105,7 +105,7 @@ layer.has_content = True
 doc.recompose()
 
 menu = {a.text(): a for a in win.menus[5].actions() if a.text()}
-check("菜单里就是这三项", list(menu) == ["高斯模糊", "像素化", "黑白"], list(menu))
+check("菜单里有四种滤镜", list(menu) == ["高斯模糊", "像素化", "黑白", "线稿"], list(menu))
 
 base = layer.image.pixelColor(50, 50).name()
 undo_before = len(doc.undo_stack)

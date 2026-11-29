@@ -14,7 +14,9 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 import theme
-from main_window import APP_NAME, MainWindow
+from project_format import PROJECT_EXT
+from preferences import APP_NAME, Preferences
+from startup import StartWindow
 
 
 class _TooltipGuard(QObject):
@@ -37,21 +39,6 @@ def app_icon() -> QIcon:
     return QIcon(pm)
 
 
-def dark_title_bar(win):
-    """Windows 10/11 深色标题栏，让原生边框和内部深色界面统一。"""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        hwnd = int(win.winId())
-        value = ctypes.c_int(1)
-        for attr in (20, 19):          # DWMWA_USE_IMMERSIVE_DARK_MODE
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
-    except Exception:
-        pass
-
-
 def run_check(out_path: str) -> int:
     """打包自检：确认 numpy / 填充 / 图层 / 存取 / 内嵌图片在 exe 内可用。"""
     import base64
@@ -70,7 +57,7 @@ def run_check(out_path: str) -> int:
     lines.append("numpy=%s" % ("bundled" if "numpy" in _s.modules else "fallback"))
     lines.append("fill=%.3fs changed=%s" % (dt, edit is not None))
     lines.append("layer_px=%s" % doc.composite.pixelColor(30, 30).name())
-    tmp = out_path + ".pcdraw"
+    tmp = out_path + PROJECT_EXT
     save_project(doc, tmp)
     d2 = load_project(tmp)
     lines.append("roundtrip_layers=%d" % len(d2.layers))
@@ -236,6 +223,14 @@ def run_check(out_path: str) -> int:
                        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
     lines.append("sym_drag_hit=%s trackpad_pan=%s" % (_hit, _c.ox != _ox))
 
+    import brushes as _brushes
+    import brush_thumbs as _thumbs
+    from brush_studio import BrushStudio as _BrushStudio
+    lines.append("brush_library=%d thumbnails=%d editor=%s" % (
+        len(_brushes.DEFAULTS),
+        sum(_thumbs.thumb_path(b).is_file() for b in _brushes.DEFAULTS),
+        bool(_BrushStudio)))
+
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     # 自检模式没有事件循环，函数返回时局部 Qt 对象会被析构，打包版里这一步
@@ -267,7 +262,7 @@ def install_qt_chinese(app):
 
 
 def project_arg() -> str:
-    """命令行里带的项目文件（双击 .pcdraw 时 Windows 会把它当参数传进来）。"""
+    """Windows 把双击打开的工程传为命令行参数。"""
     args = sys.argv[1:]
     i = 0
     while i < len(args):
@@ -325,6 +320,8 @@ class SingleInstance:
         try:
             c = self.srv.nextPendingConnection()
             c.readyRead.connect(lambda: self._read(c))
+            if c.bytesAvailable():
+                self._read(c)
         except Exception:
             pass
 
@@ -333,8 +330,9 @@ class SingleInstance:
             path = bytes(c.readAll()).decode("utf-8", "ignore").strip()
         except Exception:
             path = ""
-        self.win.raise_()
-        self.win.activateWindow()
+        shown = self.win.editor or self.win
+        shown.raise_()
+        shown.activateWindow()
         if path and os.path.isfile(path):
             self.win.open_project_file(path)
 
@@ -435,7 +433,9 @@ def main():
     except Exception:
         pass
     install_qt_chinese(app)
-    theme.apply_theme(app)
+    prefs = Preferences()
+    app.setProperty("udraw_gpu_canvas", prefs.gpu_canvas)
+    theme.apply_theme(app, prefs.appearance)
     app.setWindowIcon(app_icon())
 
     # 启动期间屏蔽提示气泡：窗口正好开在鼠标底下，Qt 会弹「鼠标下那个控件」的提示，
@@ -446,36 +446,47 @@ def main():
     app.installEventFilter(_guard)
     QTimer.singleShot(1500, lambda: app.removeEventFilter(_guard))
 
-    win = MainWindow()
-    _debug_log("main-window-created")
-    win.setWindowIcon(app_icon())
+    welcome = StartWindow(app.windowIcon())
+    welcome._single = SingleInstance(welcome)
+    welcome.show()
+    theme.title_bar(welcome)
+    if sys.platform == "win32" and getattr(sys, "frozen", False) and "--source" not in sys.argv:
+        from file_association import register_project_associations
+        QTimer.singleShot(900, lambda: register_project_associations(sys.executable))
+    _debug_log("welcome-visible")
     if "--brush-demo" in sys.argv:
         from brush_demo import populate_window
-        populate_window(win)
-    win.show()
-    dark_title_bar(win)
-    win._single = SingleInstance(win)      # 保住引用，否则监听会被回收
+        editor = welcome.open_demo()
+        populate_window(editor)
+    elif target:
+        QTimer.singleShot(0, lambda: welcome.open_project_file(target))
 
     ready_path = os.environ.get("UDRAW_READY_FILE")
     if ready_path:
         def report_ready():
             import json
-            import brushes
+            editor = welcome.editor
+            shown = editor or welcome
+            ready = {"pid": os.getpid(), "visible": shown.isVisible(),
+                     "platform": QGuiApplication.platformName(), "title": shown.windowTitle(),
+                     "source_directory": HERE, "stage": "editor" if editor else "start",
+                     "document_count": len(editor.docs) if editor else 0,
+                     "editor_loaded": "main_window" in sys.modules}
+            if editor is not None:
+                import brushes
+                from render_workers import available_workers
+                backend, device = editor.canvas.rendering_backend()
+                ready.update(render_backend=backend, render_device=device,
+                             compose_threads=available_workers(),
+                             brush_count=len(editor.brush_panel.presets),
+                             recent_count=len(editor.brush_panel.recent_presets()),
+                             settings_file=brushes.user_file())
             try:
-                with open(ready_path, "w", encoding="utf-8") as f:
-                    json.dump({"pid": os.getpid(), "visible": win.isVisible(),
-                               "platform": QGuiApplication.platformName(),
-                               "title": win.windowTitle(),
-                               "source_directory": HERE,
-                               "brush_count": len(win.brush_panel.presets),
-                               "recent_count": len(win.brush_panel.recent_presets()),
-                               "settings_file": brushes.user_file()}, f, ensure_ascii=False, indent=2)
+                with open(ready_path, "w", encoding="utf-8") as stream:
+                    json.dump(ready, stream, ensure_ascii=False, indent=2)
             except OSError:
                 pass
-        QTimer.singleShot(700, report_ready)
-
-    if target:
-        QTimer.singleShot(0, lambda: win.open_project_file(target))
+        QTimer.singleShot(600, report_ready)
 
     shot = None
     for i, a in enumerate(sys.argv):
@@ -483,6 +494,7 @@ def main():
             shot = sys.argv[i + 1]
     if shot:
         def grab():
+            win = welcome.editor or welcome
             pm = win.grab()
             ok = pm.save(shot)
             _debug_log("grab=%s visible=%s null=%s save=%s path=%s" % (

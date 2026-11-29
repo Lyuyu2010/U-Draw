@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """彩虹笔不再被改成别的笔型 + 细软笔不再出现「一点一点」。"""
-import json
 import os
 import sys
-import tempfile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,7 +31,9 @@ win.show()
 app.processEvents()
 bp = win.brush_panel
 c = win.canvas
-rain = [i for i, b in enumerate(bp.presets) if b.name == "连续彩虹"][0]
+# 旧笔型作为导入笔刷回归，特效笔已移出默认库。
+bp.presets.append(brushes.BUILTIN["连续彩虹"].copy())
+rain = len(bp.presets) - 1
 
 # ① 选彩虹笔 → 笔型必须是彩虹
 bp.select_index(rain)
@@ -74,7 +74,7 @@ check("彩虹笔画出的颜色确实在变（色相不唯一）", len(hues) >= 
 
 # ⑤ 细软笔的笔迹要均匀，不能一串珠子
 def evenness(name, size):
-    br = {b.name: b for b in brushes.DEFAULTS}[name].copy()
+    br = brushes.BUILTIN[name].copy()
     br.size = size
     d = Document(300, 40, QColor(255, 255, 255, 255))
     st = Stroke(d, d.layers[0], br, QColor(30, 30, 30))
@@ -92,18 +92,11 @@ for nm, sz in (("软圆笔", 12), ("素描铅笔", 10), ("HB 铅笔", 8)):
     check("%s %dpx 笔迹均匀（中线亮度起伏 %d < 12）" % (nm, sz, spread), spread < 12, spread)
 
 # ⑥ 手动换笔型仍然有效（功能不能丢）—— 放最后，免得污染上面的绘制测试
-idx = bp.kind_combo.findData("ballpoint")
+idx = bp.kind_combo.findData("marker")
 if idx >= 0:
     bp.kind_combo.setCurrentIndex(idx)
     app.processEvents()
-    check("手动换笔型仍然有效（改成圆珠笔）", c.brush.kind == "ballpoint", c.brush.kind)
-
-# ⑦ 存档里彩虹笔被改成别的笔型时，读档要能修回来
-d = {"kind": "ballpoint", "size": 30}
-tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
-json.dump({"edits": {"连续彩虹": d}}, tmp, ensure_ascii=False)
-tmp.close()
-os.unlink(tmp.name)
+    check("手动换笔型仍然有效（改成马克笔）", c.brush.kind == "marker", c.brush.kind)
 
 print("\n结果:", "全部通过" if ok else "有失败项")
 sys.exit(0 if ok else 1)
