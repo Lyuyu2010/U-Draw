@@ -5,8 +5,9 @@ from PySide6.QtCore import (QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSe
                             QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import (QBrush, QColor, QFont, QGuiApplication,
                            QLinearGradient, QPainter, QPen,
-                           QPolygonF)
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                           QPolygonF, QWheelEvent)
+from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QCheckBox, QComboBox,
+                               QDialog, QDialogButtonBox,
                                QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLayout, QLineEdit, QMenu,
                                QScrollArea, QSizePolicy, QSlider, QToolButton, QVBoxLayout,
@@ -372,6 +373,29 @@ class NoWheelSlider(QWidget):
         p.setBrush(QColor("#FFFFFF" if (self._hover or self._drag) else "#DCDCDC"))
         p.drawEllipse(QPointF(kx, cy), self.R - 0.9, self.R - 0.9)
         p.end()
+
+
+class NoWheelCombo(QComboBox):
+    """鼠标划过不跟着换项的下拉框。
+
+    默认的 QComboBox 只要光标停在上面滚一下，选项就变了 —— 在右侧面板里
+    上下滚动找参数时特别容易把笔型 / 混合模式滚掉。这里把滚轮让给外层滚动区
+    （在面板上滚还是滚面板），想换项仍然点开下拉选。
+    下拉展开时滚的是弹出列表本身，不受影响。
+    """
+
+    def wheelEvent(self, event):
+        host = self.parentWidget()
+        while host is not None and not isinstance(host, QAbstractScrollArea):
+            host = host.parentWidget()
+        if host is None:
+            event.ignore()
+            return
+        # 自己吃掉滚轮不会继续冒泡到滚动区，得手动转一份过去
+        QApplication.sendEvent(host.viewport(), QWheelEvent(
+            event.position(), event.globalPosition(), event.pixelDelta(), event.angleDelta(),
+            event.buttons(), event.modifiers(), event.phase(), event.inverted()))
+        event.accept()
 
 
 class ParamGroup(QWidget):
@@ -1333,7 +1357,7 @@ class PresetBar(Section):
         filters = QHBoxLayout()
         filters.setContentsMargins(0, 0, 0, 0)
         filters.setSpacing(4)
-        self.category_combo = QComboBox()
+        self.category_combo = NoWheelCombo()
         self.category_combo.setToolTip("按分类筛选；与搜索共同生效")
         self.category_combo.setMinimumWidth(66)
         self.category_combo.setMaximumWidth(170)
@@ -1851,7 +1875,7 @@ class BrushPanel(Section):
         kind_row.setSpacing(4)
         self.kind_label = QLabel("笔型")
         kind_row.addWidget(self.kind_label)
-        self.kind_combo = QComboBox()
+        self.kind_combo = NoWheelCombo()
         self.kind_combo.setMinimumWidth(0)
         self.kind_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.kind_combo.setMinimumContentsLength(5)
@@ -3181,9 +3205,29 @@ class LayersPanel(QWidget):
             f"QToolButton:checked {{ background: {C.ACCENT}; }}"))
         self.onion_btn.toggled.connect(self.onionToggled.emit)
         top.head_extra.addWidget(self.onion_btn)
-        self.active_label = QLabel("")
+        # 混合模式放标题条上：它原来独占面板的一行，图层列表因此只剩一行半。
+        # 标题条挤不下「→ 当前图层」那行字了，这条信息改挂在下拉的提示里。
+        self.blend = NoWheelCombo(self)
+        self.blend.addItems(list(BLEND_MODES))
+        self.blend.setAccessibleName("图层混合模式")
+        self.blend.setToolTip("当前图层的混合模式")
+        self.blend.setFixedHeight(21)
+        self.blend.setMinimumWidth(74)
+        self.blend.setMaximumWidth(104)
+        self.blend.setFocusPolicy(Qt.ClickFocus)
+        bind_style(self.blend, lambda: (f"QComboBox {{ background: {C.FIELD}; color: {C.TEXT};"
+            f" border: 1px solid {C.FIELD_BORDER}; border-radius: 3px; padding: 0 2px 0 5px;"
+            " font-size: 11px; }"
+            f"QComboBox::drop-down {{ width: 14px; border: none; }}"
+            f"QComboBox:focus {{ border-color: {C.ACCENT}; }}"
+            f"QComboBox QAbstractItemView {{ background: {C.CARD}; color: {C.TEXT};"
+            f" selection-background-color: {C.ACCENT}; outline: none; }}"))
+        self.blend.activated.connect(self._change_blend)
+        top.head_extra.addWidget(self.blend)
+        self.active_label = QLabel("", self)
         bind_style(self.active_label, lambda: (f"color: {C.TEXT}; font-size: 12px;"))
-        top.head_extra.addWidget(self.active_label)
+        # 不进布局：标题条宽度先给混合模式下拉，这行字只用来拼提示
+        self.active_label.hide()
         # 层数放标题条上：底部工具条要留给 9 个按钮，不能被它挤掉
         self.count = QLabel("1 / 200")
         bind_style(self.count, lambda: (f"color: {C.TEXT_FAINT}; font-size: 10px;"))
@@ -3209,17 +3253,6 @@ class LayersPanel(QWidget):
         bind_style(self.opacity_val, lambda: f"color: {C.TEXT}; font-size: 11px; background: transparent;")
         op_row.addWidget(self.opacity_val)
         top.body_layout.addLayout(op_row)
-        self.blend = QComboBox()
-        self.blend.addItems(list(BLEND_MODES))
-        self.blend.setAccessibleName("图层混合模式")
-        self.blend.setToolTip("当前图层的混合模式")
-        self.blend.activated.connect(self._change_blend)
-        blend_row = QHBoxLayout()
-        blend_label = QLabel("混合模式")
-        bind_style(blend_label, lambda: f"color: {C.TEXT_DIM}; font-size: 11px; background: transparent;")
-        blend_row.addWidget(blend_label)
-        blend_row.addWidget(self.blend, 1)
-        top.body_layout.addLayout(blend_row)
         outer.addWidget(top)
 
         # 图层列表
@@ -3935,11 +3968,13 @@ class LayersPanel(QWidget):
                 self.active_label.setText(f"→ {it.name}（文字）")
             self.active_label.setToolTip(
                 "不透明度只作用于像素图层；文字请改「文字颜色」或在组里调组不透明度")
+            self._sync_blend_tip()
             return
         if getattr(self, "selected_texts", None) and not self.selected:
             self.opacity.setEnabled(False)
             self.active_label.setText(f"→ 已选 {len(self.selected_texts)} 段文字")
             self.active_label.setToolTip("不透明度只作用于像素图层")
+            self._sync_blend_tip()
             return
         self.opacity.setEnabled(True)
         cur = self.doc.layer
@@ -3951,6 +3986,13 @@ class LayersPanel(QWidget):
         self.active_label.setText(f"→ {cur.name}" if cur else "")
         self.active_label.setToolTip(
             f"不透明度作用于「{cur.name}」" if cur else "")
+        self._sync_blend_tip()
+
+    def _sync_blend_tip(self):
+        """标题条上放不下「→ 当前图层」，这句话挂到混合模式下拉的提示里。"""
+        text = self.active_label.text().lstrip("→ ").strip()
+        self.blend.setToolTip(f"混合模式：作用于「{text}」" if text
+                              else "混合模式：作用于当前图层")
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Backspace, Qt.Key_Delete) and self.controller is not None:

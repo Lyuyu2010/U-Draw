@@ -35,12 +35,13 @@ from autosave import autosave_service
 from canvas import Canvas, load_image_file
 from retouch_tools import LIQUIFY_MODES, RETOUCH_TOOLS
 from core import (CANVAS_SIZE_LIMITS, MAX_LAYERS, SPRAY_KINDS, STAMP_KINDS, SYM_MODES, SYM_NAMES,
-                  Brush, Document, FilterEdit, PixelEdit, StructEdit, discard_project_history, export_image,
+                  Brush, Document, FilterEdit, PixelEdit, StructEdit, copy_layer_name,
+                  discard_project_history, export_image,
                   export_layer_png,
-                  image_has_content, open_image_as_document, save_project,
+                  image_has_content, ink_bounds, open_image_as_document, save_project,
                   trim_history)
-from panels import (BrushPanel, ColorPanel, LayersPanel, NoWheelSlider, PresetBar, RecentStore,
-                    RecentSwatches, SymmetryPanel)
+from panels import (BrushPanel, ColorPanel, LayersPanel, NoWheelCombo, NoWheelSlider, PresetBar,
+                    RecentStore, RecentSwatches, SymmetryPanel)
 from reference_window import ReferenceWindow
 from tab_strip import DocStrip  # noqa: F401  （测试与外部脚本按 main_window.DocStrip 取）
 import filters
@@ -53,7 +54,8 @@ from settings_dialog import SettingsDialog
 
 # 内部剪贴板：带「从哪张画布、哪个位置复制的」，所以能贴回原位。
 # 放在模块级 —— 独立窗口之间共享，拖出来的窗口也能互相粘贴。
-PASTE_BUF = {"image": None, "pos": None, "size": None, "title": ""}
+PASTE_BUF = {"image": None, "pos": None, "size": None, "title": "", "layer": "",
+             "layers": []}      # 整层复制时存图层快照；复制选区时会清空
 
 
 if ctypes is not None:
@@ -545,7 +547,7 @@ class NewDocDialog(QDialog):
             f"QLineEdit:focus {{ border-color: {C.ACCENT}; }}"))
         lay.addWidget(self.name)
 
-        self.mode = QComboBox()
+        self.mode = NoWheelCombo()
         self.mode.addItems(["普通", "像素画"])
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel("模式"))
@@ -579,7 +581,7 @@ class NewDocDialog(QDialog):
         self.h.valueChanged.connect(self._manual)
         form.addRow("宽度", self.w)
         form.addRow("高度", self.h)
-        self.bg = QComboBox()
+        self.bg = NoWheelCombo()
         self.bg.addItems(["白色", "透明"])
         form.addRow("背景", self.bg)
         lay.addLayout(form)
@@ -1558,7 +1560,7 @@ class MainWindow(QWidget):
         elif self.current_tool in ("brush", "eraser"):
             b = self._tool_brush()
             if self.current_tool == "eraser":
-                eraser = QComboBox()
+                eraser = NoWheelCombo()
                 eraser.setAccessibleName("橡皮类型")
                 for key, label in (("hard", "硬边橡皮"), ("soft", "柔边橡皮"),
                                    ("paper", "纸纹提亮橡皮")):
@@ -1621,7 +1623,7 @@ class MainWindow(QWidget):
             tool = self.current_tool
             self._range_slider = None
             if tool == "liquify":
-                mode = QComboBox()
+                mode = NoWheelCombo()
                 mode.setAccessibleName("液化方式")
                 for key, name in LIQUIFY_MODES.items():
                     mode.addItem(name, key)
@@ -1752,7 +1754,7 @@ class MainWindow(QWidget):
 
     def _build_text_options(self):
         """文字工具选项栏：文字库（字体）+ 字号 + 粗斜体 + 对齐。"""
-        combo = QComboBox()
+        combo = NoWheelCombo()
         combo.setFixedHeight(24)
         combo.setMinimumWidth(196)
         combo.setMaxVisibleItems(16)
@@ -1879,7 +1881,7 @@ class MainWindow(QWidget):
         self.sym_lbl = lbl
         self.options_layout.addWidget(lbl)
 
-        combo = QComboBox()
+        combo = NoWheelCombo()
         combo.setFixedHeight(24)
         combo.setMinimumWidth(104)
         combo.setToolTip("对称绘图：笔迹同时落在所有镜像位置上\n"
@@ -3215,7 +3217,11 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------ 编辑
     def paste_clipboard(self):
-        """粘贴：贴成新图层（原位置优先，尺寸不同就居中）。"""
+        """粘贴：贴成新图层（原位置优先，尺寸不同就居中）。
+
+        Ctrl+C 复制的是整层时，这里连同图层属性（不透明度 / 混合模式 /
+        显示状态 / 锁定）一起还原，等于「把这个图层复制一份」。
+        """
         if not self._finish_selection_preview():
             return
         doc = self.doc
@@ -3228,12 +3234,19 @@ class MainWindow(QWidget):
         # 但系统剪贴板里的图如果换过了（比如刚从别的软件复制了一张），就用那一张。
         buf_img = PASTE_BUF.get("image")
         clip_img = QApplication.clipboard().image()
+        src_name = ""
+        layers_buf = PASTE_BUF.get("layers") or []
         if buf_img is not None and not buf_img.isNull() and (
                 clip_img.isNull() or (clip_img.size() == buf_img.size()
                                       and clip_img.convertToFormat(buf_img.format()) == buf_img)):
             img = buf_img
+            src_name = PASTE_BUF.get("layer") or ""
             if PASTE_BUF.get("size") == (doc.w, doc.h):
                 pos = PASTE_BUF.get("pos") or QPoint(0, 0)
+            # 整层复制：走图层粘贴，把名字和属性一起带上
+            if layers_buf:
+                self._paste_layers(layers_buf)
+                return
         elif not clip_img.isNull():
             img = clip_img
         if img is None or img.isNull():
@@ -3242,11 +3255,12 @@ class MainWindow(QWidget):
         if pos is None:
             pos = QPoint(int((doc.w - img.width()) / 2), int((doc.h - img.height()) / 2))
 
-        n = 1
-        existing = {l.name for l in doc.layers}
-        while f"粘贴 {n}" in existing:
-            n += 1
-        name = f"粘贴 {n}"
+        # 名字跟着「从哪个图层复制的」走：图层 1 → 图层 1（副本 1）。
+        # 从别的软件贴进来的图没有来源图层，就按「图片 N」排。
+        if src_name:
+            name = copy_layer_name(src_name, [l.name for l in doc.layers])
+        else:
+            name = self._new_layer_name("图片")
         holder = {}
 
         def apply():
@@ -3263,6 +3277,63 @@ class MainWindow(QWidget):
             self.hint.setText(
                 f"已粘贴为「{name}」（{img.width()}×{img.height()}）"
                 "　移动工具可以接着摆位置")
+
+    def _paste_layers(self, items):
+        """把整层复制下来的图层贴回去：像素、位置、名字、属性一起还原。"""
+        doc = self.doc
+        if len(doc.layers) + len(items) > MAX_LAYERS:
+            dialogs.tell(self, "图层已满",
+                         f"这次要贴 {len(items)} 个图层，超过上限 {MAX_LAYERS} 个。")
+            return
+        # 尺寸不同的文档：整组按「有内容的范围」居中，相对位置不变，
+        # 也不会因为画布差太大把内容挪到画布外面去
+        dx = dy = 0
+        src_size = PASTE_BUF.get("size")
+        if src_size and tuple(src_size) != (doc.w, doc.h):
+            box = QRect()
+            for it in items:
+                ink = ink_bounds(it["image"])
+                if not ink.isNull():
+                    box = box.united(ink.translated(it.get("pos") or QPoint(0, 0)))
+            if not box.isNull():
+                dx = int((doc.w - box.width()) / 2) - box.x()
+                dy = int((doc.h - box.height()) / 2) - box.y()
+            else:
+                dx = int((doc.w - src_size[0]) / 2)
+                dy = int((doc.h - src_size[1]) / 2)
+        names = [l.name for l in doc.layers]
+        plans = []
+        for it in items:
+            name = copy_layer_name(it.get("name") or "图层", names)
+            names.append(name)
+            plans.append((name, it))
+        made = []
+
+        def apply():
+            for name, it in plans:
+                layer = doc.add_layer(name=name, above=True, select=True)
+                pos = it.get("pos") or QPoint(0, 0)
+                layer.set_ext(it["image"], (pos.x() + dx, pos.y() + dy), doc.w, doc.h)
+                layer.opacity = it.get("opacity", 1.0)
+                layer.blend = it.get("blend", "正常")
+                layer.visible = it.get("visible", True)
+                layer.locked = it.get("locked", False)
+                layer.has_content = it.get("has_content", True)
+                layer.touch()
+                made.append(layer)
+            doc.recompose()
+            return True
+
+        if not self.run_struct("粘贴图层", apply):
+            return
+        # 贴完把新图层全部选中，方便直接拖动 / 合并
+        self.layers_panel.selected = {i for i, l in enumerate(doc.layers) if l in made}
+        self.layers_panel.refresh()
+        self.canvas.update()
+        if len(made) == 1:
+            self.hint.setText(f"已粘贴图层「{made[0].name}」　属性 / 位置跟原来一样")
+        else:
+            self.hint.setText(f"已粘贴 {len(made)} 个图层（名字带「副本」，属性 / 位置不变）")
 
     # ------------------------------------------------------------ 选区 → 图层
     def _new_layer_name(self, base: str) -> str:
@@ -3301,9 +3372,11 @@ class MainWindow(QWidget):
         image, position = pixels
         return layer, QImage(image), position, what
 
-    def _clipboard_from_pixels(self, image, pos):
+    def _clipboard_from_pixels(self, image, pos, layer_name=""):
         doc = self.doc
-        PASTE_BUF.update(image=image, pos=pos, size=(doc.w, doc.h), title=doc.title)
+        # 复制的是「一块像素」而不是整层：把整层快照清掉，粘贴才会按图片走
+        PASTE_BUF.update(image=image, pos=pos, size=(doc.w, doc.h), title=doc.title,
+                         layer=layer_name, layers=[])
         QApplication.clipboard().setImage(image)
 
     def _move_pixels_to_new_layer(self, source, img, pos, base: str, label: str) -> str:
@@ -3329,16 +3402,63 @@ class MainWindow(QWidget):
         return name if self.run_struct(label, apply) else ""
 
     def copy_selection(self):
+        """复制：有选区就复制选区（可拖动的那一份），没选区就整层复制。"""
+        if not self.doc.has_selection():
+            self.copy_layers()
+            return
         got = self._grab_pixels("复制")
         if got is None:
             return
         layer, img, pos, what = got
-        self._clipboard_from_pixels(img, pos)
+        self._clipboard_from_pixels(img, pos, layer.name)
         if self.current_tool != "move":
             self.rail.select("move")
         if self.canvas.begin_float(img, pos, layer):
             self.hint.setText(
                 f"已在「{layer.name}」复制{what}　拖动摆位置 · Enter 确认 · Esc 取消")
+
+    def copy_layers(self):
+        """整层复制：记住像素、位置和图层属性，Ctrl+V 时原样贴成新图层。
+
+        以前没有选区时 Ctrl+C 只是把像素塞进剪贴板（还是「图片」），
+        空图层干脆复制不了；这条路径现在按「复制图层」来处理。
+        """
+        doc = self.doc
+        idxs = sorted(i for i in (self.layers_panel.selected or {doc.active})
+                      if 0 <= i < len(doc.layers))
+        if not idxs:
+            idxs = [doc.active]
+        if len(doc.layers) + len(idxs) > MAX_LAYERS:
+            dialogs.tell(self, "图层已满",
+                         f"再贴 {len(idxs)} 个图层就超过上限 {MAX_LAYERS} 个了。")
+            return
+        items = []
+        for i in idxs:
+            src = doc.layers[i]
+            # ext() 连画布外的内容一起带上，贴回去位置才对
+            image, pos = src.ext()
+            items.append({
+                "name": src.name,
+                "image": QImage(image),
+                "pos": QPoint(pos),
+                "opacity": src.opacity,
+                "blend": src.blend,
+                "visible": src.visible,
+                # 背景层的「锁定」是它自带的，副本贴出来要能画
+                "locked": src.locked and not getattr(src, "is_bg", False),
+                "has_content": src.has_content,
+            })
+        first = items[0]
+        PASTE_BUF.update(image=QImage(first["image"]), pos=QPoint(first["pos"]),
+                         size=(doc.w, doc.h), title=doc.title, layer=first["name"],
+                         layers=items)
+        # 系统剪贴板也放一份，贴到别的软件 / 另一个窗口时是张图
+        QApplication.clipboard().setImage(QImage(first["image"]))
+        if len(items) == 1:
+            self.hint.setText(f"已复制图层「{first['name']}」（含属性）　Ctrl+V 粘贴成新图层")
+        else:
+            self.hint.setText(
+                f"已复制 {len(items)} 个图层（含属性）　Ctrl+V 会一次贴成 {len(items)} 个新图层")
 
     def cut_selection(self):
         got = self._grab_pixels("剪切", include_outside=True)
@@ -3347,7 +3467,7 @@ class MainWindow(QWidget):
         layer, img, pos, what = got
         name = self._move_pixels_to_new_layer(layer, img, pos, "剪切", "剪切到新图层")
         if name:
-            self._clipboard_from_pixels(img, pos)
+            self._clipboard_from_pixels(img, pos, layer.name)
             self.rail.select("move")
             self.hint.setText(f"已把{what}剪到「{name}」，可直接拖动新图层")
 

@@ -43,6 +43,29 @@ FORMAT_ARGB = QImage.Format_ARGB32_Premultiplied
 FORMAT_BUF = QImage.Format_RGBA64_Premultiplied
 
 
+def copy_layer_name(base: str, used=()) -> str:
+    """复制出来的图层叫什么：「图层 1」→「图层 1（副本 1）」。
+
+    以前叫「粘贴 1」「X 副本」，一多就分不清哪个是本尊。
+    已经带「（副本 N）」的名字先剥掉再编号 —— 连着复制不会叠成
+    「图层 1（副本 1）（副本 1）」。used 传现有的图层名集合。
+    """
+    base = (base or "").strip() or "图层"
+    if base.endswith("（已锁定）"):        # 背景层名字自带这个后缀，复制时别带上
+        base = base[:-len("（已锁定）")].strip() or "图层"
+    for _ in range(4):                    # 最多剥四层，手写的怪名字也不会卡住
+        head, sep, tail = base.rpartition("（副本 ")
+        if sep and tail.endswith("）") and tail[:-1].isdigit():
+            base = head.strip() or "图层"
+            continue
+        break
+    used = set(used)
+    n = 1
+    while f"{base}（副本 {n}）" in used:
+        n += 1
+    return f"{base}（副本 {n}）"
+
+
 # ---------------------------------------------------------------- 笔刷
 # 笔型：决定笔尖的「质感」，不只是参数不同
 KINDS = ("round", "pencil", "colored_pencil", "crayon", "chalk", "charcoal",
@@ -2109,56 +2132,6 @@ class PixelStroke:
 
 
 # ---------------------------------------------------------------- 涂抹
-def _smudge_hue(colors, hi, span):
-    """HSV hue in sectors, for non-achromatic premultiplied BGRA samples."""
-    b, g, r = colors[:, :3].T
-    return np.where(hi == r, (g - b) / span,
-                    np.where(hi == g, 2 + (b - r) / span, 4 + (r - g) / span)) % 6
-
-
-def _mix_smudge(first, second, weight, out):
-    """Mix coverage linearly and keep distinct colors from averaging to gray."""
-    # Keep the usual premultiplied interpolation for transparency and neutrals.
-    out[:] = first * (1 - weight) + second * weight
-    a_b, a_g, a_r = np.moveaxis(first[..., :3].astype(np.float32, copy=False), 2, 0)
-    b_b, b_g, b_r = np.moveaxis(second[..., :3].astype(np.float32, copy=False), 2, 0)
-    high_a = np.maximum(np.maximum(a_b, a_g), a_r)
-    high_b = np.maximum(np.maximum(b_b, b_g), b_r)
-    span_a = high_a - np.minimum(np.minimum(a_b, a_g), a_r)
-    span_b = high_b - np.minimum(np.minimum(b_b, b_g), b_r)
-    mix = weight[..., 0]
-    # Skip pairs whose relative channels already coincide. A small tolerance
-    # keeps rounding in the carried samples from sending them down the hue path.
-    tolerance = 3 * np.maximum(high_a, high_b)
-    similar = ((np.abs(a_b * high_b - b_b * high_a) <= tolerance) &
-               (np.abs(a_g * high_b - b_g * high_a) <= tolerance) &
-               (np.abs(a_r * high_b - b_r * high_a) <= tolerance))
-    vivid = ((span_a > np.maximum(2, .15 * high_a)) &
-             (span_b > np.maximum(2, .15 * high_b)) & ~similar &
-             (mix > .005) & (mix < .995))
-    if not vivid.any():
-        return
-    a, b = first[vivid].astype(np.float32), second[vivid].astype(np.float32)
-    max_a, max_b = high_a[vivid], high_b[vivid]
-    range_a, range_b = span_a[vivid], span_b[vivid]
-    hue_a, hue_b = _smudge_hue(a, max_a, range_a), _smudge_hue(b, max_b, range_b)
-    turn = (hue_b - hue_a + 3) % 6 - 3
-    turn[(turn == -3) & (hue_a < hue_b)] = 3
-    portion = mix[vivid] * b[:, 3] / out[vivid, 3]
-    hue = hue_a + turn * portion
-    saturation = (range_a / max_a) * (1 - portion) + (range_b / max_b) * portion
-    value = max_a * (1 - mix[vivid]) + max_b * mix[vivid]
-    # Gradually introduce hue interpolation as the colors move further apart.
-    blend = np.clip((np.abs(turn) - .5) / 1.5, 0, 1)
-    channels = out[vivid, :3]
-    for channel, offset in enumerate((1, 3, 5)):   # B, G, R
-        sector = (hue + offset) % 6
-        ramp = np.clip(np.minimum(sector, 4 - sector), 0, 1)
-        color = value * (1 - saturation * ramp)
-        channels[:, channel] += (color - channels[:, channel]) * blend
-    out[vivid, :3] = channels
-
-
 class SmudgeStroke:
     """按笔尖行进距离搬运与混合预乘颜色，每条对称笔迹独立取样。"""
 
@@ -2171,11 +2144,8 @@ class SmudgeStroke:
         self.brush = brush
         self.foreground = foreground
         self.strength = max(0.06, min(1.0, float(strength)))
-        self._k = 1.0 - (1.0 - self.strength) ** (self.STEP / 0.25)
-        # 抓色比例：每步把落点颜色按 0.35×k 混进笔里。
-        # 抓得多 → 笔里立刻变成脚下（多是空白），颜色带不出去、拖两下就没了；
-        # 抓得少时，笔尖会把已经拾取的颜色带得更远。
-        self._grab_amount = self._k * 0.35
+        self._k = 1.0 - (1.0 - self.strength) ** (self.STEP / .17)
+        self._grab_amount = .26 + self._k * .34
         self._carry = 1.0                     # 距离下一个落点还差多少（跨事件累积）
         self.sym = sym
         self.before = QImage(layer.image)    # 取色并开始写入后才分离快照
@@ -2214,7 +2184,7 @@ class SmudgeStroke:
         # 这几块临时区按尺寸复用（涂抹是逐笔点的热路径）。
         self._pa = np.empty((n, n, 4), dtype=np.float32)
         self._out = np.empty((n, n, 4), dtype=np.float32)
-        self._diffusion = max(1, min(15, round(n * (.084 - .041 * hardness))))
+        self._diffusion = max(1, min(24, round(n * (.17 - .095 * hardness))))
 
     def _prepare(self, d: float):
         """按当前笔径准备缓冲；笔径变了就重采样（**旧内容一起缩放**，
@@ -2257,23 +2227,17 @@ class SmudgeStroke:
             src = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(H, W, 4)
             pa[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] = src[iy0:iy1, ix0:ix1]
 
-    def _grab(self, mix: float, buf):
-        n = self._n
-        out = self._out
-        sampled = self._pa
-        ba = np.frombuffer(buf.bits(), dtype=np.uint8).reshape(n, n, 4)
-        # 柔化新抓到的颜色。已带走的颜色少受反复模糊，透明边的颜料能拖得更均匀。
-        diffuse = _box_blur(sampled, self._diffusion)
+    def _grab(self, diffuse, mix: float, buf):
+        samples = np.frombuffer(buf.bits(), dtype=np.uint8).reshape(self._n, self._n, 4)
         if mix >= 1.0:
-            ba[:] = diffuse + 0.5
+            samples[:] = diffuse + .5
             return
-        # 透明处少抓一些，仍会自然淡出；不把本次刚写入的像素再抓回笔尖。
+        # Let a little paint travel beyond a transparent edge while refreshing
+        # the tip quickly whenever it crosses another painted area.
         coverage = diffuse[..., 3:4] / 255.0
-        weight = mix * (0.45 + 0.55 * coverage)
-        _mix_smudge(ba, diffuse, weight, out)
-        out += 0.5
-        np.clip(out, 0.0, 255.0, out=out)
-        ba[:] = out
+        weight = mix * (.32 + .68 * coverage)
+        self._out[:] = samples + (diffuse - samples) * weight
+        samples[:] = self._out + .5
 
     def _stamp_arrays(self, d: float, buf):
         """笔里颜色 / 遮罩按当前笔径取一份。
@@ -2304,14 +2268,8 @@ class SmudgeStroke:
                 self._mask_cache[k] = msk
         return src, msk, keep
 
-    def _blend(self, cx: float, cy: float, d: float, amount: float, buf):
-        """落点：out = 画布×(1-kM) + 笔里颜色×kM（k = 力度，M = 遮罩）。
-
-        这是**线性插值**，不是「叠一层」。差别在透明边缘：
-        SourceOver 只会让 alpha 变大，涂抹永远只能把形状往外撑；
-        插值能把 alpha 一起带过去，硬边才会被抹柔（和 PS 一致）。
-        8bit 下每步有 0.06~1.0 的混合量，柔边不会被四舍五入成硬边。
-        """
+    def _blend(self, cx: float, cy: float, d: float, amount: float, buf, diffuse):
+        """Soften the local edge, with a smaller directional contribution from the tip."""
         img = self.layer.image
         W, H = img.width(), img.height()
         src, msk, _keep = self._stamp_arrays(d, buf)
@@ -2324,15 +2282,22 @@ class SmudgeStroke:
             return
         k = msk[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0][..., None] * amount
         dest = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(H, W, 4)[iy0:iy1, ix0:ix1]
-        carried = src[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
+        rows = slice(iy0 - y0, iy1 - y0)
+        cols = slice(ix0 - x0, ix1 - x0)
+        carried = src[rows, cols]
         if not carried[..., 3].any() and not dest[..., 3].any():
             return
-        if np.array_equal(carried, dest):
-            return
-        sub = np.empty(dest.shape, dtype=np.float32)
-        _mix_smudge(dest, carried, k, sub)
-        np.clip(sub, 0.0, 255.0, out=sub)
-        result = (sub + .5).astype(np.uint8)
+        if (sh, sw) != diffuse.shape[:2]:
+            local_pixels = np.rint(diffuse).astype(np.uint8)
+            sample = QImage(local_pixels.tobytes(), self._n, self._n, self._n * 4, FORMAT_ARGB)
+            sample = sample.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            diffuse = np.frombuffer(sample.constBits(), dtype=np.uint8).reshape(sh, sw, 4)
+        local = diffuse[rows, cols].astype(np.float32, copy=False)
+        # Use both sides of a painted edge, while allowing a lightly loaded tip
+        # to extend paint into transparency. Interpolate premultiplied channels.
+        drag = 1 - local[..., 3:4] * (.76 / 255)
+        target = local + (carried - local) * drag
+        result = (dest + (target - dest) * k + .5).astype(np.uint8)
         if np.array_equal(result, dest):
             return
         del dest
@@ -2355,8 +2320,9 @@ class SmudgeStroke:
     def _step(self, x: float, y: float, d: float, weight=1.0):
         for buf, (tx, ty, _a, _flip) in zip(self._bufs, symmetry_targets(self.sym, x, y)):
             self._sample(tx, ty)
-            self._blend(tx, ty, d, self._k * weight, buf)
-            self._grab(self._grab_amount * weight, buf)
+            diffuse = _box_blur(self._pa, self._diffusion)
+            self._blend(tx, ty, d, self._k * weight, buf, diffuse)
+            self._grab(diffuse, self._grab_amount * weight, buf)
         self._last_dab = QPointF(x, y)
 
     # -- 对外 -------------------------------------------------------
@@ -2368,18 +2334,13 @@ class SmudgeStroke:
                 break
             self._sample(tx, ty)
             buf = self._bufs[i]
-            self._grab(1.0, buf)
+            self._grab(_box_blur(self._pa, self._diffusion), 1.0, buf)
             if self.foreground is not None and self.foreground.alpha():
-                # Tint only the paint the tip picked up, with matching coverage.
-                sample = np.frombuffer(buf.bits(), dtype=np.uint8).reshape(self._n, self._n, 4)
-                tint = self._pa
-                tint[..., 3] = sample[..., 3]
-                tint[..., :3] = tint[..., 3:4] * (
-                    np.asarray([self.foreground.blue(), self.foreground.green(),
-                                self.foreground.red()], dtype=np.float32) / 255)
-                weight = np.full(tint.shape[:2] + (1,), .45 * self.foreground.alphaF(), np.float32)
-                _mix_smudge(sample, tint, weight, self._out)
-                sample[:] = self._out + .5
+                p = QPainter(buf)
+                p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+                p.setOpacity(.45)
+                p.fillRect(buf.rect(), self.foreground)
+                p.end()
         self._last = self._last_dab = QPointF(pos)
         self._last_diameter = d
         self._carry = max(1.0, min(self.STEP * d, 26.0))  # 先走满一个间距才落第一笔
@@ -3121,7 +3082,7 @@ class Document:
             return None
         idx = self.active if idx is None else idx
         src = self.layers[idx]
-        dup = Layer(src.name + " 副本", self.w, self.h)
+        dup = Layer(copy_layer_name(src.name, [l.name for l in self.layers]), self.w, self.h)
         dup.image = src.image.copy()
         dup.visible = src.visible
         dup.opacity = src.opacity
@@ -3860,6 +3821,11 @@ def _ink_bounds(image):
         return QRect()
     xs = np.flatnonzero(alpha.any(axis=0))
     return QRect(QPoint(int(xs[0]), int(ys[0])), QPoint(int(xs[-1]), int(ys[-1])))
+
+
+def ink_bounds(image):
+    """图层里有内容的范围（不透明像素的外接矩形）；空图层给空 QRect。"""
+    return _ink_bounds(image)
 
 
 def _path_from_pixel_mask(mask, origin):

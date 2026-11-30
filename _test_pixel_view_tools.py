@@ -212,13 +212,12 @@ paint.end()
 blank.recompose()
 drag("smudge", (80, 85), (148, 85))
 mixed = blank.layer.image.pixelColor(111, 85)
-assert mixed.alpha() > 0 and mixed.red() > 60 and mixed.blue() > 115
+assert mixed.alpha() > 0 and mixed.red() > 32 and mixed.blue() > 115
 alphas = [blank.layer.image.pixelColor(111, y).alpha() for y in range(60, 86)]
 assert len(set(alphas)) >= 12, alphas
 
 canvas.smudge_finger = False
-for left, right, min_saturation in (
-        ("#ff0000", "#0000ff", .8), ("#ffff00", "#0000ff", .7)):
+for left, right in (("#ff0000", "#0000ff"), ("#ffff00", "#0000ff")):
     pair = Document(260, 160, QColor(left))
     paint = QPainter(pair.layer.image)
     paint.fillRect(128, 0, 132, 160, QColor(right))
@@ -227,10 +226,16 @@ for left, right, min_saturation in (
     win._add_doc(pair)
     canvas.set_zoom(1)
     canvas.smudge_strength = .5
-    drag("smudge", (90, 80), (185, 80))
-    intermediate = [pair.layer.image.pixelColor(x, 80) for x in range(133, 160)]
-    assert all(c.saturationF() > min_saturation for c in intermediate), (left, right)
-    assert len({c.hue() for c in intermediate}) > 6 and pair.undo()
-print("OK finger painting leaves an empty layer transparent, soft edges and vivid mixed colors")
+    canvas.smudge_brush.hardness = .25
+    drag("smudge", (127, 46), (127, 116))
+    row = [pair.layer.image.pixelColor(x, 80) for x in range(112, 146)]
+    assert len({c.blue() for c in row}) > 12
+    assert max(abs(a.blue() - b.blue()) for a, b in zip(row, row[1:])) < 170
+    assert all(c.alpha() == 255 and c.green() == (c.red() if left == "#ffff00" else 0)
+               for c in row)
+    assert pair.layer.image.pixelColor(80, 80) == QColor(left)
+    assert pair.layer.image.pixelColor(180, 80) == QColor(right)
+    assert pair.undo()
+print("OK blank finger painting, soft transitions across two-color edges, original hues and local footprint")
 win._force_close = True
 win.close()

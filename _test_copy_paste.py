@@ -51,7 +51,8 @@ check("复制不改原内容", layer.image.pixelColor(150, 150).red() > 180,
 win.paste_clipboard()
 check("粘贴出一个新图层", len(doc.layers) == n0 + 1, f"{n0}->{len(doc.layers)}")
 new_layer = doc.layers[doc.active]
-check("粘贴的图层名是「粘贴 N」", new_layer.name.startswith("粘贴"), new_layer.name)
+check("粘贴的图层名是「源图层（副本 N）」",
+      new_layer.name.startswith("图层 1（副本 ") or "（副本 " in new_layer.name, new_layer.name)
 check("原位粘贴：红色块还在 100,100",
       new_layer.image.pixelColor(150, 150).red() > 180,
       new_layer.image.pixelColor(150, 150).name())
