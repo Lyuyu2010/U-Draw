@@ -32,7 +32,7 @@ POPUP_DIR = _data_dir("brush_thumbs_popup")
 
 def _key(brush: Brush, w: int, h: int, ss: int) -> str:
     fields = tuple(getattr(brush, f) for f in Brush.FIELDS)
-    raw = repr((fields, w, h, ss, THUMB_COLOR.rgba())).encode("utf-8")
+    raw = repr((3, fields, w, h, ss, THUMB_COLOR.rgba())).encode("utf-8")
     return hashlib.sha1(raw).hexdigest()
 
 

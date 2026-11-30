@@ -5,6 +5,7 @@ import struct
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
+from layer_blend import PSD_BLEND_NAMES
 
 PSD_LIMIT = 16384
 
@@ -48,7 +49,7 @@ def _render_pixels(layer, notes):
     return image
 
 
-def _put_layer(doc, name, image, origin, group="", visible=True, opacity=1.0):
+def _put_layer(doc, name, image, origin, group="", visible=True, opacity=1.0, blend="正常"):
     from core import FORMAT_ARGB, Layer
 
     target = QImage(doc.w, doc.h, FORMAT_ARGB)
@@ -59,6 +60,7 @@ def _put_layer(doc, name, image, origin, group="", visible=True, opacity=1.0):
     layer.group = group
     layer.visible = visible
     layer.opacity = opacity
+    layer.blend = blend
     if image is not None:
         rgba = image if image.mode == "RGBA" else image.convert("RGBA")
         data = rgba.tobytes()
@@ -101,7 +103,9 @@ def import_psd(path):
     def add_layer(layer, group="", visible=True, opacity=1.0):
         visible = visible and layer.visible
         opacity *= layer.opacity / 255
-        if layer.blend_mode not in (BlendMode.NORMAL, BlendMode.PASS_THROUGH):
+        blend = PSD_BLEND_NAMES.get(layer.blend_mode.value)
+        if (blend is None and layer.blend_mode != BlendMode.PASS_THROUGH) or (
+                layer.is_group() and blend not in (None, "正常")):
             notes.add("混合模式")
         if layer.clipping:
             notes.add("剪贴蒙版")
@@ -133,7 +137,8 @@ def import_psd(path):
         if layer.width > PSD_LIMIT or layer.height > PSD_LIMIT:
             raise ValueError(f"图层「{layer.name}」超出 {PSD_LIMIT} 像素上限。")
         image = _render_pixels(layer, notes)
-        _put_layer(doc, layer.name, image, QPoint(layer.left, layer.top), group, visible, opacity)
+        _put_layer(doc, layer.name, image, QPoint(layer.left, layer.top), group, visible, opacity,
+                   blend or "正常")
 
     for layer in psd:
         add_layer(layer)

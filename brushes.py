@@ -444,25 +444,103 @@ _PREVIOUS_MIGRATION_IDS = {
     str(uuid.uuid5(_LIBRARY_NAMESPACE, "legacy:" + name)): name
     for name in (*_PROMOTED_PRESETS, *_REMOVED_PRESETS)
 }
+PAPER_ERASER = _b("修整", "纸纹提亮橡皮", size=42, hardness=0.34, spacing=0.09,
+                  flow=0.80, opacity=0.76, grain=1.0, grain_type="grit", grain_scale=4,
+                  mode="erase", pressure_opacity=True, min_opacity=0.12, build_up=True)
+
 _NEW_PRESETS = (
     _b("勾线", "双线车线笔", "twin", size=31, hardness=0.97, spacing=0.06,
        roundness=0.76, angle_follow=1.0, stabilize=0.22, pressure_size=False),
     _b("漫画网点", "漫画网点笔", size=68, hardness=0.98, spacing=0.09,
        grain=1.0, grain_type="screen", pattern_scale=10, screen_coverage=0.43,
        pressure_size=False),
-    _b("修整", "纸纹提亮橡皮", size=42, hardness=0.34, spacing=0.09, flow=0.80,
-       opacity=0.76, grain=1.0, grain_type="grit", grain_scale=4, mode="erase",
-       pressure_opacity=True, min_opacity=0.12, build_up=True),
+    _b("油画", "尼克式厚涂滚笔", "roller", size=62, spacing=.055, flow=.91, hardness=.8,
+       angle_follow=1, roundness=.8, min_size=.48, pattern_scale=22, wet=.23,
+       pressure_opacity=True, min_opacity=.12, build_up=True),
+    _b("油画", "湿鬃混色笔", "dry_flats", size=64, spacing=.065, flow=.80,
+       wet=.78, hardness=.51, angle_follow=1, roundness=.73, pattern_scale=16,
+       pressure_opacity=True, build_up=True),
+    _b("水彩", "清水柔边笔", "round", size=98, spacing=.085, flow=.31,
+       opacity=.48, wet=.76, hardness=.17, pressure_size=False, pressure_opacity=True),
+    _b("水彩", "水渍晕花", "bloom", size=68, spacing=.25, opacity=.68, flow=.82, wet=.53,
+       pattern_scale=27, build_up=True),
+    _b("漫画网点", "连续斜排线", "hatch", size=50, spacing=.05, pattern_scale=12,
+       pressure_size=False),
+    _b("油画", "哑光水粉平涂", "matte_gouache", size=58, spacing=.07, flow=1,
+       hardness=.97, roundness=.78, angle_follow=.48, min_size=.43),
+    _b("勾线", "楔头漫画墨笔", "ink_wedge", size=18, spacing=.066, angle=22,
+       angle_follow=.56, min_size=.09, taper=.25, stabilize=.12),
+    _b("油画", "帆布干扫笔", "dry_flats", size=51, spacing=.11, hardness=.64,
+       angle_follow=1, pattern_scale=22, pressure_opacity=True, flow=.72, build_up=True),
+    _b("蜡笔色粉", "颗粒阴影笔", "grain_shade", size=74, spacing=.14, hardness=.22,
+       pressure_opacity=True, min_opacity=.06, pattern_scale=15, flow=.62, build_up=True),
+    _b("勾线", "同宽技术墨线", "round", size=5, spacing=.045, hardness=.93,
+       pressure_size=False, pressure_opacity=False, min_size=1, stabilize=.43),
+    _b("铅笔", "叠色彩铅", "colored_pencil", size=13, spacing=.10, flow=.77,
+       grain=.83, grain_type="paper", grain_scale=2.6, pressure_opacity=True,
+       min_opacity=.16, build_up=True),
+    _b("水彩", "透明罩染笔", "round", size=82, spacing=.055, hardness=.64,
+       opacity=.29, flow=.68, grain=.28, grain_type="paper", grain_scale=3,
+       pressure_size=False, pressure_opacity=True, build_up=False),
+    _b("漫画网点", "散点描影笔", "stipple", size=54, spacing=.065, pattern_scale=19,
+       hardness=.86, pressure_size=False, pressure_opacity=True, build_up=True),
+    _b("炭笔粉笔", "压缩炭块笔", "charcoal_block", size=58, spacing=.12, flow=.83,
+       pattern_scale=18, angle_follow=.73, pressure_opacity=True, build_up=True),
+    _b("水彩", "水洗排笔", "wash_flat", size=77, roundness=.52, angle_follow=.8,
+       spacing=.08, opacity=.64, wet=.23, pressure_opacity=True, build_up=True),
+    _b("马克笔", "双色阶马克笔", "duo_marker", size=35, angle=37, spacing=.075,
+       hardness=.95, pressure_size=False, min_size=1),
+    _b("勾线", "分毫墨笔", "sumi_fork", size=30, angle_follow=.9, roundness=.75,
+       min_size=.08, taper=.28, spacing=.06, pressure_opacity=True),
+    _b("油画", "窄平刷修边", "detail_flat", size=29, angle_follow=1, spacing=.033,
+       hardness=.91, min_size=.44, pressure_size=True, stabilize=.14),
+    BUILTIN["油彩堆色纹"],
 )
+_BETA2_RETIRED = (
+    PAPER_ERASER,
+    _b("油画", "颗粒滚涂笔", "roller", size=62, spacing=.075, flow=.91, hardness=.8,
+       angle_follow=1, roundness=.8, min_size=.48, pattern_scale=22,
+       pressure_opacity=True, min_opacity=.12, build_up=True),
+    _b("纹理", "干滚筒铺色笔", "roller", size=96, spacing=.16, flow=.69, hardness=.43,
+       angle_follow=.8, roundness=.72, pattern_scale=40, pressure_opacity=True, build_up=True),
+    _b("铅笔", "石墨接触笔", "graphite", size=18, spacing=.055, flow=.73, pattern_scale=8,
+       pressure_opacity=True, build_up=True),
+    _b("纹理", "孔洞海绵", "sponge", size=54, spacing=.40, flow=.95, pattern_scale=22,
+       size_jitter=.15),
+    _b("勾线", "剪纸色块笔", "paper_cut", size=35, spacing=.12, hardness=1,
+       pressure_size=False, min_size=1, angle_follow=.21),
+    _b("纹理", "碎岩颗粒笔", "stone_grain", size=92, spacing=.26, pattern_scale=35,
+       size_jitter=.17, angle_jitter=.45, flow=.86, build_up=True),
+)
+BUILTIN.update((b.name, b) for b in _BETA2_RETIRED)
 BUILTIN.update((b.name, b) for b in _NEW_PRESETS)
+COMMON_PRESETS = ("硬圆笔", "软圆笔", "平涂圆笔", "素描铅笔", "2B 铅笔", "G 笔",
+                  "同宽技术墨线", "水彩湿边笔", "透明罩染笔", "哑光水粉平涂",
+                  "尼克式厚涂滚笔", "湿鬃混色笔", "柔边喷枪")
 DEFAULTS = [BUILTIN[name] for name in _WORKING_PRESETS] + list(_NEW_PRESETS)
 DEFAULTS.extend(BUILTIN[name] for name in _PROMOTED_PRESETS)
+DEFAULTS.sort(key=lambda b: COMMON_PRESETS.index(b.name) if b.name in COMMON_PRESETS
+              else len(COMMON_PRESETS))
 _CURATED = frozenset(b.name for b in DEFAULTS)
 PREFERRED_KINDS = frozenset(b.kind for b in DEFAULTS)
 
 _SPECIAL_KINDS = frozenset(b.kind for b in STUDIO_DEFAULTS) | frozenset((
     "spray", "splatter", "leaf", "grass", "star", "sparkle", "bubble", "ring", "halftone"))
 _DESCRIPTIONS = {
+    "roller": "不规则宽笔头和细颗粒，顺着运笔方向滚涂，可逐笔叠色。",
+    "matte_gouache": "高覆盖的哑光色块，略带不规则笔边。",
+    "ink_wedge": "压感与不对称楔尖组合，适合漫画转锋和收细。",
+    "dry_flats": "分叉笔锋留下细束和断续帆布纹。",
+    "grain_shade": "松散的颜色颗粒，用于侧涂、投影和薄罩染。",
+    "paper_cut": "不透明的剪纸轮廓，便于铺平图形与色块。",
+    "charcoal_block": "方头炭块以断续颗粒铺排阴影，适合侧锋速写。",
+    "wash_flat": "平排笔丝和浅积水边，适合洗出大片水彩色面。",
+    "stone_grain": "分层分布的不规则石面颗粒，适合风景和材质。",
+    "duo_marker": "同一笔触保留一实一虚的边缘，用于速记和结构暗面。",
+    "sumi_fork": "压感分毫，收细时仍可留下两条分开的墨锋。",
+    "detail_flat": "窄而平直的边，用于厚涂修边和小面积高光。",
+    "custom_shape": "使用图像笔尖的轮廓，随前景色上色。",
+    "custom_stamp": "按间距盖印导入的图片，保留原色和透明度。",
     "chisel": "斜切平头，转弯时形成宽窄书法笔画", "rake": "多齿平行线束，随运笔方向转动",
     "graphite": "细碎石墨接触纹，可按压力控制浓淡并逐笔叠色", "pastel": "多尺度破碎粉末，不是毛边圆笔",
     "wax": "块状蜡质与纵向拖痕", "dry_ink": "干墨飞白，保留断续空隙", "sponge": "不规则孔洞与块状接触",
@@ -824,6 +902,11 @@ def save_user_presets(presets, meta=None):
 def builtin_origin(brush: Brush):
     """是内置笔就返回它的原名，否则 None。"""
     return getattr(brush, "origin", None)
+
+
+def brush_group(value):
+    text = value.strip() if isinstance(value, str) else ""
+    return text if text and text not in (FAVORITE_GROUP, RECENT_GROUP, BUILTIN_GROUP) else USER_GROUP
 
 
 def all_groups(presets, meta=None) -> list:

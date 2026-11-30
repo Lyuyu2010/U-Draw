@@ -16,18 +16,21 @@ PARALLEL_PIXELS = 1_048_576
 _pool = None
 
 
-def _paint_layers(target, rect, clip, layers, offset=0):
+def _paint_layers(target, rect, clip, layers, offset=0, modes=None):
     painter = QPainter(target)
     try:
         painter.translate(0, -offset)
         if clip is not None:
             painter.setClipRegion(clip)
         painter.setCompositionMode(QPainter.CompositionMode_Source)
-        first_covers_rect = bool(layers and layers[0][1] == 1.0 and layers[0][0].rect().contains(rect))
+        first_covers_rect = bool(layers and modes is None and layers[0][1] == 1.0
+                                 and layers[0][0].rect().contains(rect))
         if not first_covers_rect:
             painter.fillRect(rect, Qt.transparent)
         for i, (image, opacity) in enumerate(layers):
-            if i or not first_covers_rect:
+            if modes is not None:
+                painter.setCompositionMode(modes[i])
+            elif i or not first_covers_rect:
                 painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
             painter.setOpacity(opacity)
             painter.drawImage(rect, image, rect)
@@ -57,13 +60,13 @@ def available_workers():
     return MAX_WORKERS if _native_blend() is not None else 1
 
 
-def composite_layers(target, rect, clip, layers):
+def composite_layers(target, rect, clip, layers, modes=None):
     """Finish all raster work before the view or any edit can read the result."""
     pixels = rect.width() * rect.height()
     jobs = min(MAX_WORKERS, pixels // PARALLEL_PIXELS, rect.height() // 32)
     blend = _native_blend() if jobs >= 2 and len(layers) >= 2 else None
-    if blend is None or (clip is not None and clip.rectCount() > 1):
-        _paint_layers(target, rect, clip, layers)
+    if modes is not None or blend is None or (clip is not None and clip.rectCount() > 1):
+        _paint_layers(target, rect, clip, layers, modes=modes)
         return
     width, size = target.width(), target.size()
     if (target.format() != QImage.Format_ARGB32_Premultiplied

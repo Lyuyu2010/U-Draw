@@ -5,12 +5,14 @@ import math
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFormLayout,
+    QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSlider, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
 from brushes import PREFERRED_KINDS, USER_GROUP, brush_description
+from brush_tip import CUSTOM_TIPS, import_tip, read_tip
+import dialogs
 from core import (
     Brush, KIND_NAMES, SPRAY_KINDS, STAMP_KINDS, Stroke, _PreviewDoc,
     brush_test_surface, preview_image,
@@ -149,7 +151,7 @@ class BrushStudio(QDialog):
                       "sat_jitter", "val_jitter", "color_cycle")),
     )
 
-    def __init__(self, source, color, param_groups, tips, create=False, parent=None):
+    def __init__(self, source, color, param_groups, tips, create=False, parent=None, *, categories=()):
         super().__init__(parent)
         self.base = source.copy()
         self.draft = source.copy()
@@ -195,7 +197,7 @@ class BrushStudio(QDialog):
         choices = {
             "mode": ("绘制方式", Brush.MODES),
             "kind": ("笔尖形状", {k: label for k, label in KIND_NAMES.items()
-                                    if k in PREFERRED_KINDS or k == source.kind}),
+                                    if k in PREFERRED_KINDS or k in CUSTOM_TIPS or k == source.kind}),
             "grain_type": ("纹理类型", Brush.GRAIN_TYPES),
             "scatter_axis": ("散布方向", Brush.SCATTER_AXES),
         }
@@ -234,6 +236,16 @@ class BrushStudio(QDialog):
                 control.setToolTip(tooltip)
                 form.addRow(label, control)
                 self.controls[field] = control
+                if field == "kind":
+                    self.tip_status = QLabel()
+                    self.tip_status.setWordWrap(True)
+                    tip_buttons = QHBoxLayout()
+                    for tip_kind, name in CUSTOM_TIPS.items():
+                        button = QPushButton("导入" + name + "…")
+                        button.clicked.connect(lambda _=False, k=tip_kind: self.import_image_tip(k))
+                        tip_buttons.addWidget(button)
+                    form.addRow(tip_buttons)
+                    form.addRow(self.tip_status)
             scroll = QScrollArea()
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setWidgetResizable(True)
@@ -281,9 +293,16 @@ class BrushStudio(QDialog):
         self.name_edit.setMaxLength(48)
         names.addWidget(self.name_edit, 2)
         names.addWidget(QLabel("分类"))
-        self.group_edit = QLineEdit(USER_GROUP)
+        self.group_combo = NoWheelCombo()
+        self.group_combo.setEditable(True)
+        self.group_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.group_combo.addItems(list(dict.fromkeys((USER_GROUP, *categories))))
+        self.group_combo.setCurrentText(source.group or USER_GROUP)
+        self.group_combo.setAccessibleName("保存到画笔分类")
+        self.group_combo.setToolTip("选择现有分类，或输入新的分类名称")
+        self.group_edit = self.group_combo.lineEdit()
         self.group_edit.setMaxLength(30)
-        names.addWidget(self.group_edit, 1)
+        names.addWidget(self.group_combo, 1)
         root.addLayout(names)
         actions = QHBoxLayout()
         reset = QPushButton("恢复参数")
@@ -295,13 +314,14 @@ class BrushStudio(QDialog):
         actions.addWidget(cancel)
         if not create:
             apply = QPushButton("应用到当前画笔")
+            self.apply_button = apply
             apply.setToolTip("更新当前预设的参数，和在右侧面板调节的效果相同")
             apply.clicked.connect(lambda: self.done(self.APPLY))
             actions.addWidget(apply)
         self.save_button = QPushButton("保存画笔" if create else "另存为新画笔")
         self.save_button.setObjectName("primary")
         self.save_button.clicked.connect(lambda: self.done(self.SAVE_NEW))
-        self.name_edit.textChanged.connect(lambda value: self.save_button.setEnabled(bool(value.strip())))
+        self.name_edit.textChanged.connect(lambda _: self.update_availability())
         actions.addWidget(self.save_button)
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
@@ -350,6 +370,28 @@ class BrushStudio(QDialog):
             self.controls[field].setEnabled(enabled)
         self.mouse_pressure.setEnabled(b.pressure_size or b.pressure_opacity)
         self.color_button.setEnabled(b.mode == "paint")
+        custom = b.kind in CUSTOM_TIPS
+        loaded = not read_tip(b.tip_png).isNull() if custom else True
+        self.tip_status.setVisible(custom)
+        self.tip_status.setText("笔尖已载入，可在右侧试画。" if loaded else "请导入一张图片作为笔尖。")
+        self.save_button.setEnabled(loaded and bool(self.name_edit.text().strip()))
+        if hasattr(self, "apply_button"):
+            self.apply_button.setEnabled(loaded)
+
+    def import_image_tip(self, kind):
+        path, _ = QFileDialog.getOpenFileName(self, "导入笔尖图片", "",
+                                             "图片 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)")
+        if not path:
+            return
+        try:
+            self.draft.tip_png = import_tip(path, kind)
+        except ValueError as exc:
+            dialogs.tell(self, "无法导入笔尖", str(exc), kind="warning")
+            return
+        self.draft.kind = kind
+        self.draft.spacing = .9 if kind == "custom_stamp" else .08
+        self.sync_controls()
+        self.render_sample()
 
     def set_param(self, field, value):
         if value is None:

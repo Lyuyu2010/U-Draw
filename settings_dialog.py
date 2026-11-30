@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """Settings shared by the start screen and the editor."""
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeySequence
+from PySide6.QtGui import QBrush, QColor, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QHBoxLayout, QHeaderView, QKeySequenceEdit,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
                                QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from theme import C, bind_style, title_bar
+from canvas_refresh import (DisplayRefresh, FIXED_REFRESH_RATES, effective_refresh_rate,
+                            supported_refresh_rates)
+from color_picker import PICKER_STYLES
 from preferences import (COMMANDS, MAX_AUTOSAVE_MINUTES, MAX_UNDO_LIMIT,
                          NATIVE, PORTABLE,
                          TOOLS, TOOL_ORDER, ShortcutMap, portable_key)
@@ -48,6 +51,7 @@ class SettingsDialog(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         title_bar(self)
+        self._display_refresh.bind(self.windowHandle())
 
     def _appearance(self):
         page = QWidget()
@@ -57,6 +61,11 @@ class SettingsDialog(QDialog):
         self.theme.addItem("浅色", "light")
         self.theme.setCurrentIndex(self.theme.findData(self.prefs.appearance))
         form.addRow("界面主题", self.theme)
+        self.picker = QComboBox()
+        for key, label in PICKER_STYLES.items():
+            self.picker.addItem(label, key)
+        self.picker.setCurrentIndex(self.picker.findData(self.prefs.color_picker))
+        form.addRow("取色板样式", self.picker)
         return page
 
     def _performance(self):
@@ -67,8 +76,27 @@ class SettingsDialog(QDialog):
         self.gpu.addItem("CPU", False)
         self.gpu.setCurrentIndex(self.gpu.findData(self.prefs.gpu_canvas))
         form.addRow("画布显示", self.gpu)
-        note = QLabel("更改在重启 U Draw 后生效。")
+        note = QLabel("更改画布显示方式需重启 U Draw。")
         form.addRow(note)
+
+        self.refresh = QComboBox()
+        self.refresh.addItem("自动（推荐）", "auto")
+        self.refresh.addItem("垂直同步", "vsync")
+        for rate in FIXED_REFRESH_RATES:
+            self.refresh.addItem(f"{rate} Hz", str(rate))
+        self.refresh.setCurrentIndex(self.refresh.findData(self.prefs.canvas_refresh))
+        form.addRow("画布刷新率", self.refresh)
+        bind_style(self.refresh.view(), lambda: f"QAbstractItemView::item:disabled {{ color: {C.TEXT_FAINT}; }}")
+        self.refresh_screen = QLabel()
+        form.addRow("当前屏幕", self.refresh_screen)
+        self.refresh_note = QLabel()
+        self.refresh_note.setWordWrap(True)
+        form.addRow(self.refresh_note)
+        self._display_refresh = DisplayRefresh(self)
+        self._display_refresh.changed.connect(self._update_refresh_choices)
+        self.refresh.currentIndexChanged.connect(self._update_refresh_choices)
+        self._update_refresh_choices()
+
         editor = self.parentWidget()
         canvas = getattr(editor, "canvas", None)
         if canvas is not None:
@@ -77,6 +105,30 @@ class SettingsDialog(QDialog):
             from render_workers import available_workers
             form.addRow("大区域合成线程", QLabel(str(available_workers())))
         return page
+
+    def _update_refresh_choices(self):
+        hz = self._display_refresh.rate
+        detected = self._display_refresh.detected_rate
+        self.refresh_screen.setText(f"{hz:.2f}".rstrip("0").rstrip(".") + " Hz"
+                                    if detected is not None else "未检测到，按 60 Hz 处理")
+        possible = supported_refresh_rates(hz)
+        for rate in FIXED_REFRESH_RATES:
+            item = self.refresh.model().item(self.refresh.findData(str(rate)))
+            item.setEnabled(rate in possible)
+            item.setData(None if rate in possible else QBrush(QColor(C.TEXT_FAINT)), Qt.ForegroundRole)
+            item.setToolTip("" if rate in possible else "高于当前屏幕的刷新率")
+        mode = self.refresh.currentData()
+        if mode == "auto":
+            fixed = f"固定档推荐 {possible[-1]} Hz。" if possible else ""
+            note = "自动跟随当前屏幕，切换屏幕后随即调整。" + fixed
+        elif mode == "vsync":
+            note = "使用 GPU 的帧交换同步。CPU 显示按当前屏幕刷新率限制重绘。"
+        elif mode and int(mode) not in possible:
+            rate = effective_refresh_rate(mode, hz)
+            note = f"{mode} Hz 高于当前屏幕，暂用 {rate:g} Hz。切回支持的屏幕后自动恢复。"
+        else:
+            note = "固定档限制画布的重绘频率。修改后立即生效。"
+        self.refresh_note.setText(note)
 
     def _saving(self):
         page = QWidget()
@@ -210,7 +262,9 @@ class SettingsDialog(QDialog):
                 used[key] = name
                 mapping[name].append(key)
         self.prefs.appearance = self.theme.currentData()
+        self.prefs.color_picker = self.picker.currentData()
         self.prefs.gpu_canvas = bool(self.gpu.currentData())
+        self.prefs.canvas_refresh = self.refresh.currentData()
         self.prefs.autosave_enabled = self.autosave.isChecked()
         self.prefs.autosave_minutes = self.autosave_minutes.value()
         self.prefs.project_history_enabled = self.project_history.isChecked()

@@ -7,13 +7,14 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QVBoxLayout, QListWidget,
 import brushes
 from brush_thumbs import thumb_pixmap
 from core import KIND_NAMES
-from theme import C, bind_style
+from theme import C, bind_style, title_bar
 
 
 class BrushCard(QWidget):
     chosen = Signal(int)
     editing = Signal(int)
     favorite = Signal(int)
+    exporting = Signal(int)
     def __init__(self, index, brush, selected, parent=None):
         super().__init__(parent)
         self.index, self.brush, self.selected = index, brush, selected
@@ -51,11 +52,14 @@ class BrushCard(QWidget):
         menu = QMenu(self)
         edit = menu.addAction("编辑画笔…")
         favorite = menu.addAction("切换常用收藏")
+        export = menu.addAction("导出画笔…")
         clicked = menu.exec(event.globalPos())
         if clicked is edit:
             self.editing.emit(self.index)
         elif clicked is favorite:
             self.favorite.emit(self.index)
+        elif clicked is export:
+            self.exporting.emit(self.index)
 
 
 class BrushLibraryWindow(QDialog):
@@ -110,6 +114,10 @@ class BrushLibraryWindow(QDialog):
         footer.addWidget(back); root.addLayout(footer)
         panel.presetChanged.connect(self.queue_refresh)
         self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        title_bar(self)
 
     def _items(self):
         if self.group == brushes.RECENT_GROUP:
@@ -214,6 +222,7 @@ class BrushLibraryWindow(QDialog):
             card.chosen.connect(self.choose)
             card.editing.connect(self.edit)
             card.favorite.connect(self.panel.toggle_favorite)
+            card.exporting.connect(self.panel.export_preset)
             self.grid.addWidget(card,n//cols,n%cols)
             card.show()
         rows = (len(items)+cols-1)//cols

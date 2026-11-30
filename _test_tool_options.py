@@ -55,7 +55,7 @@ check("旧橡皮笔型和流量、硬度迁移为标准圆橡皮",
 option_labels = {label.text() for label in win.options_layout.parentWidget().findChildren(QLabel)
                  if label.isVisible()}
 check("橡皮选项栏保留大小和不透明度", {"大小", "不透明度"} <= option_labels)
-check("橡皮选项栏隐藏流量和硬度", not {"流量", "硬度"} & option_labels)
+check("橡皮选项栏支持硬度调节", "硬度" in option_labels and "流量" not in option_labels)
 check("右侧橡皮面板隐藏笔刷编辑和高级组",
       win.brush_panel.studio_button.isHidden()
       and all(group.isHidden() for group in win.brush_panel.param_groups.values()))
@@ -69,7 +69,7 @@ win._set_opacity(35)
 win._set_flow(45)
 win._set_hardness(20)
 check("不透明度写进了橡皮", abs(eb.opacity - 0.35) < 0.01, eb.opacity)
-check("橡皮的流量和硬度保持固定", eb.flow == 1 and eb.hardness == 1)
+check("橡皮只调节硬度", eb.flow == 1 and abs(eb.hardness - .2) < .01)
 check("画笔参数没被污染", (paint.opacity, paint.flow, paint.hardness) == paint_params)
 
 # ---------- 涂抹 ----------

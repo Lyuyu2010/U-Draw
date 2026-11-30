@@ -284,6 +284,22 @@ def _draw(p: QPainter, name: str):
         p.drawArc(QRectF(12.4, 4.2, 5.6, 5.6), -55 * 16, 110 * 16)
         p.drawArc(QRectF(12.4, 9.8, 5.6, 5.6), -55 * 16, 110 * 16)
 
+    elif name == "sharpen":
+        p.drawLine(QPointF(4, 15), QPointF(9.7, 4))
+        p.drawLine(QPointF(9.7, 4), QPointF(16, 15))
+        p.drawLine(QPointF(16, 15), QPointF(4, 15))
+        p.drawLine(QPointF(9.7, 8), QPointF(9.7, 11.5))
+
+    elif name == "liquify":
+        path = QPainterPath(QPointF(10, 2.7))
+        path.cubicTo(8.5, 6, 4.5, 8.6, 4.5, 12.7)
+        path.cubicTo(4.5, 19.4, 15.5, 19.4, 15.5, 12.7)
+        path.cubicTo(15.5, 8.8, 11.7, 6, 10, 2.7)
+        p.drawPath(path)
+        wave = QPainterPath(QPointF(6.7, 12))
+        wave.cubicTo(9, 10.1, 11.1, 14.8, 13.5, 12)
+        p.drawPath(wave)
+
     elif name == "text":
         # 衬线 T
         pen = QPen(col, 1.9)

@@ -4,10 +4,14 @@ from collections import OrderedDict
 from functools import lru_cache
 
 from PySide6.QtCore import QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QPainter, QRegion
+from PySide6.QtGui import QColor, QOffscreenSurface, QOpenGLContext, QPainter, QRegion
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication
 
+from theme import C
+
+GL_SCISSOR_TEST = 0x0C11
+GL_COLOR_BUFFER_BIT = 0x4000
 
 @lru_cache(maxsize=1)
 def hardware_renderer():
@@ -42,6 +46,10 @@ class GLViewport(QOpenGLWidget):
     def __init__(self, parent, renderer):
         super().__init__(parent)
         self.renderer = renderer
+        surface_format = self.format()
+        surface_format.setSwapInterval(1)
+        surface_format.setSamples(4)
+        self.setFormat(surface_format)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.NoFocus)
         self.setUpdateBehavior(QOpenGLWidget.PartialUpdate)
@@ -66,13 +74,26 @@ class GLViewport(QOpenGLWidget):
         self._damage = None
         if damage.isEmpty():
             return
+        # A logical damage scissor can round inward at a fractional DPI screen edge.
+        # Clear all physical pixels before repainting whenever damage touches the fringe.
+        full = self.rect()
+        bounds = damage.boundingRect()
+        repaint_all = (bounds.right() >= full.right() - 1 or bounds.bottom() >= full.bottom() - 1)
+        if repaint_all:
+            gl = self.context().functions()
+            gl.glDisable(GL_SCISSOR_TEST)
+            color = QColor(C.CANVAS)
+            gl.glClearColor(color.redF(), color.greenF(), color.blueF(), 1.0)
+            gl.glClear(GL_COLOR_BUFFER_BIT)
+            bounds = full
         painter = QPainter(self)
         if not painter.isActive():
             QTimer.singleShot(0, self.parentWidget()._disable_gpu)
             return
-        painter.setClipRegion(damage)
+        if not repaint_all:
+            painter.setClipRegion(damage)
         try:
-            self.parentWidget()._paint_scene(painter, damage.boundingRect(), gpu=self)
+            self.parentWidget()._paint_scene(painter, bounds, gpu=self)
         finally:
             painter.end()
 

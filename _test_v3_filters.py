@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton
 
 app = QApplication([])
 import filters
@@ -55,9 +55,9 @@ def edge_img(w=60, h=40):
 src = edge_img()
 
 # ---------------------------------------------------------------- 滤镜表
-check("正好四种滤镜", len(filters.FILTERS) == 4, len(filters.FILTERS))
 names = [n for _k, n, _f, _p in filters.FILTERS]
-check("名字对得上", names == ["高斯模糊", "像素化", "黑白", "线稿"], names)
+check("滤镜注册表", names == ["高斯模糊", "像素化", "黑白", "线稿", "锐化",
+                            "亮度／对比度", "饱和度", "棕褐色"], names)
 check("每个滤镜都有参数定义",
       all(len(filters.params_for(k)) >= 1 for k, _n, _f, _p in filters.FILTERS))
 
@@ -105,7 +105,7 @@ layer.has_content = True
 doc.recompose()
 
 menu = {a.text(): a for a in win.menus[5].actions() if a.text()}
-check("菜单里有四种滤镜", list(menu) == ["高斯模糊", "像素化", "黑白", "线稿"], list(menu))
+check("修整工具不出现在滤镜菜单", list(menu) == [name for name in names if name != "锐化"], list(menu))
 
 base = layer.image.pixelColor(50, 50).name()
 undo_before = len(doc.undo_stack)
@@ -138,6 +138,39 @@ win.undo()
 app.processEvents()
 check("一步撤销回到原样", layer.image.pixelColor(50, 50).name() == base,
       layer.image.pixelColor(50, 50).name())
+
+# Batch scope preserves per-layer alpha/visibility and commit is one history step.
+hidden = doc.add_layer("隐藏测试", select=False)
+hidden.image.fill(QColor(230, 80, 35, 130))
+hidden.visible = False
+locked = doc.add_layer("锁定测试", select=False)
+locked.image.fill(QColor("cyan"))
+locked.locked = True
+hidden_before, locked_before = QImage(hidden.image), QImage(locked.image)
+menu["黑白"].trigger()
+batch = next(cb for cb in win.findChildren(QCheckBox) if cb.text() == "应用所有图层")
+batch.setChecked(True)
+app.processEvents()
+check("所有图层预览也可以取消", layer.image.pixelColor(50, 50).name() != base)
+win._filter_cancel()
+check("批量取消恢复原图", hidden.image == hidden_before and layer.image.pixelColor(50, 50).name() == base)
+menu["黑白"].trigger()
+app.processEvents()
+batch = next(cb for cb in win.findChildren(QCheckBox)
+             if cb.text() == "应用所有图层" and cb.isVisible())
+batch.setChecked(True)
+win._filter_apply()
+check("隐藏的未锁定图层也生效", hidden.image != hidden_before and not hidden.visible)
+check("锁定图层保持原样", locked.image == locked_before)
+check("批量滤镜只记一步", len(doc.undo_stack) == undo_before + 1)
+hidden_after = QImage(hidden.image)
+check("一步撤销整批", doc.undo() and hidden.image == hidden_before
+      and layer.image.pixelColor(50, 50).name() == base)
+check("一步重做整批", doc.redo() and hidden.image == hidden_after)
+doc.undo()
+doc.layers.remove(hidden)
+doc.layers.remove(locked)
+doc.recompose()
 
 # 换滤镜：**不落地**，仍基于同一份原图预览（以前会自动应用，导致层层叠加）
 menu["像素化"].trigger()

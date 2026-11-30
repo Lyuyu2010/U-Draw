@@ -31,7 +31,7 @@ def stroke_image(brush):
 
 
 def verify_catalog():
-    assert len(brushes.DEFAULTS) == len({b.name for b in brushes.DEFAULTS}) == 42
+    assert len(brushes.DEFAULTS) == len({b.name for b in brushes.DEFAULTS}) == 60
     rendered = set()
     for b in brushes.DEFAULTS:
         image = preview_image(b, 136, 70, ss=1)
@@ -77,7 +77,7 @@ def verify_migration(path):
                     {"name": "连续彩虹", "kind": "round", "size": 11}],
     }, ensure_ascii=False), encoding="utf-8")
     presets, meta = brushes.load_library()
-    assert len(presets) == 44 and meta["browse"]["category"] == brushes.BUILTIN_GROUP
+    assert len(presets) == len(brushes.DEFAULTS) + 2 and meta["browse"]["category"] == brushes.BUILTIN_GROUP
     pencil = next(b for b in presets if b.name == "HB 铅笔")
     key = brushes.brush_key(pencil)
     assert brushes.builtin_origin(pencil) == "HB 铅笔" and pencil.size == 35.4
@@ -180,7 +180,7 @@ def verify_editor(app, path):
     app.processEvents()
     panel = window.brush_panel
     assert panel.bar.category_combo.currentData() == brushes.BUILTIN_GROUP
-    assert len(panel.bar.filtered_presets()) == 42
+    assert len(panel.bar.filtered_presets()) == len(brushes.DEFAULTS)
     verify_fold(app, window)
     panel.select_index(0, remember=False)
     original = panel.presets[0].as_dict()

@@ -4,8 +4,8 @@
 只写「能进 PS 继续修」需要的东西：尺寸、图层顺序、每层位置（整层铺满画布，
 内容位置天然保留）、可见性、不透明度、图层名（含中文）、透明通道，外加一张合成图。
 
-不写：混合模式（本程序只有「正常」）、图层组（PSD 的组要 lsct 段，成本高收益低，
-这里按 z 序摊平成普通图层）、图层样式、蒙版、文字层（文字已经落成像素）。
+保留支持的混合模式。图层组在导出时按 z 序摊平成普通图层，文字栅格化。
+图层样式和蒙版不单独写入 PSD。
 
 文件结构按 Adobe 的 PSD 规范（8BPS / version 1 / RGB / 8bit / 4 通道），
 通道数据用 PackBits（RLE）压，PS / GIMP / Krita / Affinity 都能直接打开。
@@ -15,6 +15,7 @@ import re
 import struct
 
 from PySide6.QtGui import QImage, QPainter
+from layer_blend import psd_blend_key
 
 SIG = b"8BPS"
 BLEND_NORMAL = b"norm"
@@ -116,7 +117,7 @@ def build_psd(doc) -> bytes:
     sources = []
     for layer in doc.layers:
         vis, op = doc.layer_state(layer)
-        sources.append((layer.name, layer.image, vis, op))
+        sources.append((layer.name, layer.image, vis, op, psd_blend_key(layer.blend)))
     for it in doc.texts:
         img = QImage(w, h, QImage.Format_ARGB32)
         img.fill(0)
@@ -128,24 +129,24 @@ def build_psd(doc) -> bytes:
         it.draw(p)
         p.end()
         it.visible = was
-        sources.append((it.name, img, was, 1.0))
+        sources.append((it.name, img, was, 1.0, BLEND_NORMAL))
 
     chunks = []
-    for name, img, vis, op in sources:
+    for name, img, vis, op, blend in sources:
         if img.width() != w or img.height() != h:
             img = img.scaled(w, h)
-        chans = _channel_bytes(img)
+        chans = _channel_bytes(img.convertToFormat(QImage.Format_ARGB32))
         enc = {}
         for cid, rows in chans.items():
             lengths, data = _rle_channel(rows)
             enc[cid] = (lengths, data)
-        chunks.append((name, vis, op, enc))
+        chunks.append((name, vis, op, blend, enc))
 
     # ---- 图层信息段
     layer_records = bytearray()
     channel_data = bytearray()
     layer_records += struct.pack(">h", len(chunks))
-    for name, vis, op, enc in chunks:
+    for name, vis, op, blend, enc in chunks:
         # 每层都铺满画布：位置信息天然保留（内容在哪就在哪）
         layer_records += struct.pack(">iiii", 0, 0, h, w)
         ids = [-1, 0, 1, 2]                     # A, R, G, B
@@ -154,7 +155,7 @@ def build_psd(doc) -> bytes:
             lengths, data = enc[cid if cid >= 0 else 3]
             total = 2 + 2 * len(lengths) + len(data)
             layer_records += struct.pack(">hI", cid, total)
-        layer_records += b"8BIM" + BLEND_NORMAL      # 混合模式：签名 + 键
+        layer_records += b"8BIM" + blend
         # 组是摊平成普通图层的，所以组的可见性 / 不透明度要算进每层里
         layer_records += bytes([
             max(0, min(255, int(round(op * 255)))),
@@ -170,7 +171,7 @@ def build_psd(doc) -> bytes:
         layer_records += struct.pack(">I", len(extra))
         layer_records += extra
 
-    for name, vis, op, enc in chunks:
+    for name, vis, op, blend, enc in chunks:
         for cid in (-1, 0, 1, 2):
             lengths, data = enc[cid if cid >= 0 else 3]
             channel_data += struct.pack(">H", 1)          # 1 = RLE

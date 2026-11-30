@@ -6,6 +6,7 @@ import sys
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette, QFont
+from PySide6.QtWidgets import QLabel
 
 
 class C:
@@ -61,6 +62,7 @@ QWidget {{
     color: {C.TEXT};
 }}
 QMainWindow, QDialog {{ background: {C.DOCK}; }}
+QLabel {{ background: transparent; }}
 
 QMenuBar {{
     background: {C.CHROME};
@@ -133,7 +135,7 @@ QPushButton#primary {{
 }}
 QPushButton#primary:hover {{ background: #4A9DF5; }}
 
-QCheckBox {{ spacing: 6px; color: {C.TEXT_DIM}; }}
+QCheckBox {{ background: transparent; spacing: 6px; color: {C.TEXT_DIM}; }}
 QCheckBox::indicator {{
     width: 13px; height: 13px;
     border: 1px solid {C.FIELD_BORDER};
@@ -167,7 +169,6 @@ QStatusBar {{
 QStatusBar::item {{ border: none; }}
 
 QSplitter::handle {{ background: {C.SEPARATOR}; }}
-QSplitter::handle:horizontal {{ width: 2px; }}
 
 QLabel#panelTitle {{
     color: {C.TEXT_DIM};
@@ -219,7 +220,25 @@ def bind_style(widget, factory, recolor=True):
     """Keep this widget's style tied to the active palette, including custom UI rules."""
     widget._theme_style = factory, recolor
     css = factory()
+    if "{" not in css:
+        has_background = re.search(r"(?:^|;)\s*background(?:-color)?\s*:", css) is not None
+        if isinstance(widget, QLabel) and not has_background:
+            css = css.rstrip().rstrip(";") + "; background: transparent;"
+        elif has_background:
+            # Declaration-only widget styles also match every descendant in Qt.
+            # Scope them to the owner so labels inherit the surface underneath.
+            scope = widget.property("udrawStyleScope")
+            if scope is None:
+                scope = f"w{id(widget):x}"
+                widget.setProperty("udrawStyleScope", scope)
+            css = f'*[udrawStyleScope="{scope}"] {{ {css} }}'
     widget.setStyleSheet(chroma(css) if recolor else css)
+
+
+def bind_surface(widget, color, border=""):
+    """Paint the whole container before its transparent controls."""
+    widget.setAttribute(Qt.WA_StyledBackground)
+    bind_style(widget, lambda: f"background: {getattr(C, color)}; {border}")
 
 
 def title_bar(window):

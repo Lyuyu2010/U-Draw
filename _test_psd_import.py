@@ -52,7 +52,7 @@ with TemporaryDirectory() as temporary:
     doc, notice = import_psd(project)
     assert [layer.name for layer in doc.layers] == ["底色", "描边", "草稿"]
     assert doc.path is None and doc.modified and doc.w == 64 and doc.h == 48
-    assert "混合模式" in notice
+    assert "混合模式" not in notice and doc.layers[2].blend == "正片叠底"
     assert doc.layers[1].opacity == 160 / 255
     assert doc.groups[doc.layers[1].group].name == "线稿"
     assert doc.layers[1].image.pixelColor(3, 4).alpha() == 0
@@ -64,6 +64,7 @@ with TemporaryDirectory() as temporary:
     export_psd(doc, str(exported))
     roundtrip, _ = import_psd(exported)
     assert [layer.name for layer in roundtrip.layers] == ["底色", "描边", "草稿"]
+    assert roundtrip.layers[2].blend == "正片叠底"
 
     flat = scratch / "flat.psd"
     PSDImage.new("RGB", (15, 11), color=(255, 0, 0)).save(flat)

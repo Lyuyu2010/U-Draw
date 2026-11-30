@@ -16,7 +16,7 @@ from PySide6.QtGui import (QAction, QColor, QCursor, QFont,
                            QGuiApplication,
                            QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
-from PySide6.QtWidgets import (QApplication, QColorDialog, QComboBox,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
                                QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMenu,
@@ -26,14 +26,17 @@ from PySide6.QtWidgets import (QApplication, QColorDialog, QComboBox,
                                QWidget)
 
 import dialogs
+from brushes import PAPER_ERASER
 import fonts as fontlib
 import icons
 import psd_export
 from about_dialogs import AboutDialog, SponsorDialog
 from autosave import autosave_service
 from canvas import Canvas, load_image_file
+from retouch_tools import LIQUIFY_MODES, RETOUCH_TOOLS
 from core import (CANVAS_SIZE_LIMITS, MAX_LAYERS, SPRAY_KINDS, STAMP_KINDS, SYM_MODES, SYM_NAMES,
-                  Brush, Document, PixelEdit, StructEdit, discard_project_history, export_image,
+                  Brush, Document, FilterEdit, PixelEdit, StructEdit, discard_project_history, export_image,
+                  export_layer_png,
                   image_has_content, open_image_as_document, save_project,
                   trim_history)
 from panels import (BrushPanel, ColorPanel, LayersPanel, NoWheelSlider, PresetBar, RecentStore,
@@ -41,7 +44,7 @@ from panels import (BrushPanel, ColorPanel, LayersPanel, NoWheelSlider, PresetBa
 from reference_window import ReferenceWindow
 from tab_strip import DocStrip  # noqa: F401  （测试与外部脚本按 main_window.DocStrip 取）
 import filters
-from theme import C, apply_theme, bind_style, mode as theme_mode
+from theme import C, apply_theme, bind_style, bind_surface, mode as theme_mode
 from project_format import (NATIVE_PROJECT_SUFFIXES, PROJECT_EXT, PROJECT_FILTER,
                             PROJECT_SAVE_FILTER, PROJECT_SUFFIXES)
 from psd_import import open_project_file
@@ -69,12 +72,13 @@ DEFAULT_W, DEFAULT_H = 1920, 1080
 # v3.0 开发线：S1~S3（第一梯队）已并入，S4~S9 完成后在 S9 定 3.0.0 正式号
 
 # (组键, 名称, 快捷键, 图标, 子工具列表)  —— 选区三个工具合并成一个按钮
-PIXEL_HIDDEN_TOOLS = ("smudge", "text")
+PIXEL_HIDDEN_TOOLS = (*RETOUCH_TOOLS, "text")
 TOOL_GROUPS = [
     ("move", "移动图层", "V", "move", None),
     ("brush", "画笔", "B", "brush", None),
     ("eraser", "橡皮擦", "E", "eraser", None),
-    ("smudge", "涂抹", "S", "smudge", None),
+    ("smudge", "修整", "S", "smudge",
+     [("smudge", "涂抹", "S"), ("sharpen", "锐化", ""), ("liquify", "液化", "")]),
     ("bucket", "油漆桶", "G", "bucket", None),
     ("eyedropper", "吸管", "I", "eyedropper", None),
     ("select", "选区", "M", "marquee",
@@ -194,7 +198,7 @@ class ToolRail(QWidget):
         self.current = None
         self.current_tool = "brush"
         self.pixel_workspace = False
-        self.group_tool = {"select": "marquee", "shape": "rect"}
+        self.group_tool = {"select": "marquee", "shape": "rect", "smudge": "smudge"}
         for gkey, name, sc, ic, subs in TOOL_GROUPS:
             if gkey == "eyedropper":
                 b = EyedropperButton()
@@ -218,12 +222,12 @@ class ToolRail(QWidget):
                     act.triggered.connect(lambda _=False, k=tkey: self.select(k))
                 b.setMenu(menu)
                 b.setPopupMode(QToolButton.DelayedPopup)   # 长按 0.4s 弹出子工具
-                b.setToolTip(f"{name}  ({sc})\n长按或点右下角小三角切换矩形/椭圆/套索")
+                b.setToolTip(f"{name}\n长按或点右下角切换工具")
             elif gkey == "eyedropper":
                 b.setToolTip("吸管（I）\n短按切换；长按拖到画布松开取色，然后返回原工具")
             else:
                 b.setToolTip(f"{name}  ({sc})")
-            b.clicked.connect(lambda _=False, k=gkey: self.select(k))
+            b.clicked.connect(lambda _=False, k=gkey: self.select(self.group_tool.get(k, k)))
             self._tool_layout.addWidget(b, 0, Qt.AlignHCenter)
             self.buttons[gkey] = b
             self._refresh_group_icon(gkey)
@@ -299,7 +303,7 @@ class ToolRail(QWidget):
 
         keys = prefs.keys
         self._shortcut_keys = keys
-        names = {"move": "移动图层", "brush": "画笔", "eraser": "橡皮", "smudge": "涂抹",
+        names = {"move": "移动图层", "brush": "画笔", "eraser": "橡皮",
                  "bucket": "填充", "eyedropper": "吸管", "text": "文字", "hand": "抓手"}
         for key, label in names.items():
             self.buttons[key].setToolTip(keys.hint(label, label))
@@ -334,6 +338,8 @@ class ToolRail(QWidget):
         self.buttons["shape"].setToolTip(
             keys.hint(name, "矩形工具" if shape == "rect" else "切换形状")
             + "\n" + keys.hint("切换形状", "切换形状"))
+        name = TOOL_NAMES[self.group_tool["smudge"]]
+        self.buttons["smudge"].setToolTip(keys.hint(name, name) + "\n长按或点右下角切换涂抹／锐化／液化")
 
     def _paint_swatch(self, e):
         p = QPainter(self.swatch)
@@ -393,7 +399,8 @@ class ToolRail(QWidget):
     def set_pixel_workspace(self, enabled):
         self.pixel_workspace = enabled
         for key in PIXEL_HIDDEN_TOOLS:
-            self.buttons[key].setVisible(not enabled)
+            if key in self.buttons:
+                self.buttons[key].setVisible(not enabled)
 
     def select(self, key):
         """key 可以是具体工具名（brush / marquee…）或组名（select）。"""
@@ -418,6 +425,21 @@ class ToolRail(QWidget):
 
     def set_tool(self, tool):
         self.select(tool)
+
+
+class _RotationSlider(NoWheelSlider):
+    def _value_at(self, x):
+        if abs(x - self._x_of(0)) <= 3:
+            return 0
+        return super()._value_at(x)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = False
+            self.setValue(0)
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
 
 
 class _OptionSlider(NoWheelSlider):
@@ -662,7 +684,7 @@ class MainWindow(QWidget):
         self._filter_state = None     # 滤镜预览状态（None = 没在预览）
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
-        self._filter_timer.setInterval(80)
+        self._filter_timer.setInterval(50)
         self._filter_timer.timeout.connect(self._filter_refresh)
         self._syncing_brush_sliders = False
         # 文字颜色 + 它自己的一排「最近使用」（跟颜色面板那份分开存）
@@ -682,7 +704,7 @@ class MainWindow(QWidget):
         QApplication.instance().installEventFilter(self)
         self._bind_layout_save()
         # 布局恢复完再压一次对称面板：去掉说明文字省下的高度转给图层。
-        QTimer.singleShot(0, self.sym_panel._cap_content_height)
+        QTimer.singleShot(0, self, self.sym_panel._cap_content_height)
         # 首帧自适应画布。注意：拖出独立窗口时文档会带着自己的缩放进来，
         # 这一下 fit 会把刚还原的缩放冲掉（用户反馈「拖进去画布位置变了」），
         # 所以拖出时用 _skip_initial_fit 跳过。
@@ -721,7 +743,7 @@ class MainWindow(QWidget):
         # 顶部菜单条
         bar = QWidget()
         bar.setFixedHeight(26)
-        bind_style(bar, lambda: (f"background: {C.CHROME};"))
+        bind_surface(bar, "CHROME")
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(2, 0, 8, 0)
         bl.setSpacing(2)
@@ -732,7 +754,7 @@ class MainWindow(QWidget):
         self.options_bar = QWidget()
         self.options_bar.setMinimumHeight(30)
         self.options_bar.setMaximumHeight(110)
-        bind_style(self.options_bar, lambda: (f"background: {C.CHROME}; border-bottom: 1px solid {C.SEPARATOR};"))
+        bind_surface(self.options_bar, "CHROME")
         bar_lay = QVBoxLayout(self.options_bar)
         bar_lay.setContentsMargins(0, 0, 0, 0)
         bar_lay.setSpacing(0)
@@ -797,7 +819,7 @@ class MainWindow(QWidget):
         # 右侧面板：颜色 + 画笔（可上下滚动） / 图层
         dock = QWidget()
         dock.setMinimumWidth(248)
-        bind_style(dock, lambda: (f"background: {C.DOCK}; border-left: 1px solid {C.SEPARATOR};"))
+        bind_surface(dock, "DOCK")
         dl = QVBoxLayout(dock)
         dl.setContentsMargins(0, 0, 0, 0)
         dl.setSpacing(0)
@@ -822,7 +844,7 @@ class MainWindow(QWidget):
         self.dock_split.setStretchFactor(3, 1)       # 多出来的高度给图层
         self.dock_split.setSizes([300, 128, 155, 190])
         self.brush_panel.setMinimumHeight(150)
-        self.layers_panel.setMinimumHeight(190)
+        self.layers_panel.setMinimumHeight(167)
         dl.addWidget(self.dock_split)
 
         # 左右可拖：画布 ←→ 右面板（像原版那样自己调宽度）
@@ -895,7 +917,7 @@ class MainWindow(QWidget):
         self._refresh_title()
         # 分隔条样式：窗口级一次下发（以前 5 个分栏各设一次，每次都要重新 polish
         # 整棵子树，合计 86ms；这样只要 17ms，新建窗口 / 拖出独立窗口都更快）
-        bind_style(self, lambda: (f"background: {C.DOCK};"
+        bind_style(self, lambda: (f"MainWindow {{ background: {C.DOCK}; }}"
             f"QSplitter::handle {{ background: #3C3C3C; }}"
             f"QSplitter::handle:hover {{ background: #4E4E4E; }}"
             f"QSplitter::handle:pressed {{ background: {C.ACCENT}; }}"
@@ -912,7 +934,7 @@ class MainWindow(QWidget):
         lay.setContentsMargins(6, 0, 9, 0)
         lay.setSpacing(6)
         lay.addWidget(QLabel("画布旋转"))
-        self.rotation_slider = NoWheelSlider()
+        self.rotation_slider = _RotationSlider()
         self.rotation_slider.setRange(-180, 180)
         self.rotation_slider.setFixedWidth(105)
         self.rotation_slider.setAccessibleName("画布角度")
@@ -927,7 +949,7 @@ class MainWindow(QWidget):
 
     # 右侧面板改版后，旧的分栏比例会把画笔面板压得太窄，这里只在版本一致时恢复
     # v11：预设区去掉了分类标签、末尾多了「新建画笔」格子，旧比例会把格子挤成一条缝
-    LAYOUT_VERSION = 11
+    LAYOUT_VERSION = 12
     PRESET_HEIGHT_VERSION = 2
 
     SPLIT_KEYS = ("main_split", "dock_split", "left_split", "top_split",
@@ -938,9 +960,16 @@ class MainWindow(QWidget):
         if sp is self.main_split:
             return [1000, 282]
         if sp is self.dock_split:
-            return [330, 180, 170, 170]
+            available = sp.height() - sp.handleWidth() * (sp.count() - 1)
+            color = self.color_panel.preferred_height(available)
+            symmetry = self.sym_panel.minimumHeight()
+            brush = self.brush_panel.default_height()
+            layers = max(167, available - color - symmetry - brush)
+            return [color, symmetry, brush, layers]
         if sp is self.canvas_split:
-            return [520, PresetBar.DEFAULT_HEIGHT]
+            total = sp.height() - sp.handleWidth()
+            brushes = min(PresetBar.DEFAULT_HEIGHT, max(122, round(total * .23)))
+            return [max(240, total - brushes), brushes]
         if sp is self.left_split:
             return [42, 1200]
         if sp is self.top_split:
@@ -949,6 +978,7 @@ class MainWindow(QWidget):
 
     def _restore_window_state(self):
         if getattr(self, "_secondary", False):
+            QTimer.singleShot(0, self, self._apply_workspace_defaults)
             return          # 独立窗口用默认大小，别把主窗口的位置抄过来
         st = self._qsettings()
         geo = st.value("window/geometry")
@@ -959,6 +989,7 @@ class MainWindow(QWidget):
         except (TypeError, ValueError):
             ver = 1
         if ver != self.LAYOUT_VERSION:
+            QTimer.singleShot(0, self, self._apply_workspace_defaults)
             return
         restore_preset_size = (st.value("window/preset_height_version", 0, type=int)
                                == self.PRESET_HEIGHT_VERSION)
@@ -1209,13 +1240,14 @@ class MainWindow(QWidget):
         a_save = self._act("保存", self.save_project, "保存")
         a_saveas = self._act("另存为…", self.save_project_as, "另存为")
         a_export = self._act("导出 PNG / JPG…", self.export, "导出图片")
+        a_export_layer = self._act("导出单个图层为 PNG…", lambda: self.export_single_layer())
         a_psd = self._act("导出 PSD 工程（分层）…", self.export_psd_file)
         a_close = self._act("关闭当前文档", lambda: self._close_doc(self.doc_index), "关闭文档")
         a_quit = self._act("退出", self.close, "退出")
         for w in (a_new, a_open, a_import, a_import_layer):
             m_file.addAction(w)
         m_file.addSeparator()
-        for w in (a_save, a_saveas, a_export, a_psd):
+        for w in (a_save, a_saveas, a_export, a_export_layer, a_psd):
             m_file.addAction(w)
         m_file.addSeparator()
         m_file.addAction(a_close)
@@ -1324,6 +1356,8 @@ class MainWindow(QWidget):
 
         m_filter = QMenu("滤镜", self)
         for _key, _label, _fn, _p in filters.FILTERS:
+            if _key == "sharpen":
+                continue
             # triggered 会塞一个 checked=False 进来，必须用 checked 占住第一个位置，
             # 否则它会把 _k 的默认值覆盖掉 —— 之前「所有滤镜都没效果、换一个也不变」
             # 就是栽在这：每次都在调 apply_filter(False)。
@@ -1448,6 +1482,35 @@ class MainWindow(QWidget):
             bind_style(cap, lambda: (f"color: {C.ACCENT}; padding-right: 6px;"))
             self.options_layout.addWidget(cap)
 
+            modes = QWidget()
+            modes.setObjectName("transformModes")
+            mode_row = QHBoxLayout(modes)
+            mode_row.setContentsMargins(3, 2, 3, 2)
+            mode_row.setSpacing(2)
+            group = QButtonGroup(modes)
+            current = "mesh" if self.canvas.tf_mesh_mode else "corner" if self.canvas.tf_corner_mode else "normal"
+            buttons = {}
+            for key, label, tip in (("normal", "缩放／旋转", "拖动手柄缩放，框外拖动旋转"),
+                                    ("corner", "四角变形", "独立调整四个角点"),
+                                    ("mesh", "网格变形", "拖动 3×3 网格的控制点局部变形")):
+                button = QToolButton()
+                button.setText(label)
+                button.setToolTip(tip)
+                button.setCursor(Qt.PointingHandCursor)
+                button.setCheckable(True)
+                group.addButton(button)
+                button.setChecked(key == current)
+                button.clicked.connect(lambda _=False, choice=key: self._set_transform_mode(choice))
+                mode_row.addWidget(button)
+                buttons[key] = button
+            self._tf_corner_button, self._tf_mesh_button = buttons["corner"], buttons["mesh"]
+            bind_style(modes, lambda: (
+                f"QWidget#transformModes {{ background: {C.FIELD}; border: 1px solid {C.FIELD_BORDER}; border-radius: 7px; }}"
+                f"QToolButton {{ color: {C.TEXT_DIM}; background: transparent; border: 0; border-radius: 4px; padding: 4px 8px; }}"
+                f"QToolButton:hover {{ color: {C.TEXT}; background: {C.HOVER}; }}"
+                f"QToolButton:checked {{ color: #FFFFFF; background: {C.ACCENT}; }}"))
+            self.options_layout.addWidget(modes)
+
             self._opt_slider("旋转", -180, 180, int(round(self.canvas._tf.angle)), "°",
                              self.canvas.tf_set_angle, width=104)
             self._opt_slider("缩放", 5, 400, int(round(self.canvas.tf_scale_pct())), " %",
@@ -1459,7 +1522,7 @@ class MainWindow(QWidget):
                 self.options_layout.addWidget(b)
 
             self.options_layout.addStretch(1)
-            tip = QLabel("框内拖动移动 · 拖角缩放 · 框外旋转 · 双击/Enter 应用 · Esc 取消")
+            tip = QLabel("Enter 应用 · Esc 取消")
             bind_style(tip, lambda: (f"color: {C.TEXT_FAINT}; font-size: 10px;"))
             self.options_layout.addWidget(tip)
 
@@ -1494,6 +1557,15 @@ class MainWindow(QWidget):
             self._build_sym_options()
         elif self.current_tool in ("brush", "eraser"):
             b = self._tool_brush()
+            if self.current_tool == "eraser":
+                eraser = QComboBox()
+                eraser.setAccessibleName("橡皮类型")
+                for key, label in (("hard", "硬边橡皮"), ("soft", "柔边橡皮"),
+                                   ("paper", "纸纹提亮橡皮")):
+                    eraser.addItem(label, key)
+                eraser.setCurrentIndex(eraser.findData(self.canvas.eraser_mode))
+                eraser.activated.connect(lambda index: self._set_eraser_mode(eraser.itemData(index)))
+                self.options_layout.addWidget(eraser)
             self._size_slider = self._opt_slider("大小", 1, 400, int(b.size), " px",
                                                  self._set_size, width=112)
             self._range_slider = None
@@ -1512,11 +1584,11 @@ class MainWindow(QWidget):
                     "笔尖大小会被限制在这个范围内；画布上会显示范围光圈。")
             self._opt_slider("不透明度", 1, 100, int(b.opacity * 100), " %",
                              self._set_opacity, width=84)
+            self._opt_slider("硬度", 0, 100, round(b.hardness * 100), " %",
+                             self._set_hardness, width=72)
             if self.current_tool == "brush":
                 self._opt_slider("流量", 1, 100, int(b.flow * 100), " %",
                                  self._set_flow, width=72)
-                self._opt_slider("硬度", 0, 100, int(b.hardness * 100), " %",
-                                 self._set_hardness, width=72)
                 if b.grain_type == "screen":
                     self._screen_dot_slider = self._opt_slider(
                         "网点大小", 0, 100, round(b.screen_coverage * 100), " %",
@@ -1539,9 +1611,35 @@ class MainWindow(QWidget):
             self._opt_slider("硬度", 0, 100, int(b.hardness * 100), " %",
                              self._set_hardness, width=72)
             self._build_sym_options()
-            tip = QLabel("按住拖动把颜色抹开　力度越大带得越远")
-            bind_style(tip, lambda: (f"color: {C.TEXT_FAINT}; font-size: 11px; padding-left: 4px;"))
-            self.options_layout.addWidget(tip)
+            finger = QCheckBox("指绘（带前景色）")
+            finger.setToolTip("起笔时先拾取当前图层的颜色，再混入少量前景色。空白处起笔时不会凭空上色。")
+            finger.setChecked(self.canvas.smudge_finger)
+            finger.toggled.connect(lambda on: setattr(self.canvas, "smudge_finger", on))
+            self.options_layout.addWidget(finger)
+        elif self.current_tool in ("sharpen", "liquify"):
+            cv = self.canvas
+            tool = self.current_tool
+            self._range_slider = None
+            if tool == "liquify":
+                mode = QComboBox()
+                mode.setAccessibleName("液化方式")
+                for key, name in LIQUIFY_MODES.items():
+                    mode.addItem(name, key)
+                mode.setCurrentIndex(mode.findData(cv.liquify_mode))
+                mode.currentIndexChanged.connect(lambda _: setattr(cv, "liquify_mode", mode.currentData()))
+                self.options_layout.addWidget(mode)
+            self._size_slider = self._opt_slider("大小", 4, 600, round(self._tool_brush().size), " px",
+                                                 self._set_size, width=112)
+            field = tool + "_strength"
+            self._opt_slider("强度", 1, 100, getattr(cv, field), " %",
+                             lambda value: setattr(cv, field, value), width=112)
+            if tool == "sharpen":
+                self._opt_slider("细节半径", 1, 12, cv.sharpen_radius, " px",
+                                 lambda value: setattr(cv, "sharpen_radius", value), width=80)
+                protect = QCheckBox("保护细节")
+                protect.setChecked(cv.sharpen_protect)
+                protect.toggled.connect(lambda on: setattr(cv, "sharpen_protect", on))
+                self.options_layout.addWidget(protect)
         elif self.current_tool == "text":
             self._build_text_options()
         elif self.current_tool in SELECT_TOOLS:
@@ -1900,7 +1998,21 @@ class MainWindow(QWidget):
         选项栏、快捷键、滚轮都改「当前这支」，不会互相覆盖。"""
         return self.canvas.active_brush()
 
-    TOOL_BRUSH_ATTRS = ("eraser_brush", "smudge_brush")
+    TOOL_BRUSH_ATTRS = ("eraser_brush", "smudge_brush", "sharpen_brush", "liquify_brush")
+
+    def _set_eraser_mode(self, mode):
+        cv = self.canvas
+        if mode == cv.eraser_mode:
+            return
+        previous = cv.eraser_brush
+        brush = PAPER_ERASER.copy() if mode == "paper" else Brush(
+            name="橡皮", kind="round", hardness=.18 if mode == "soft" else 1, mode="erase")
+        brush.size, brush.stabilize = previous.size, previous.stabilize
+        previous.apply_from(brush)
+        cv.eraser_mode = mode
+        cv.refresh_brush_cursor()
+        self._bind_brush_panel("eraser")
+        self._build_options()
 
     def _save_tool_brushes(self):
         """橡皮 / 涂抹的笔尖参数单独存一份（和画笔预设库无关）。"""
@@ -1914,9 +2026,19 @@ class MainWindow(QWidget):
             except (TypeError, ValueError):
                 pass
         st.setValue("tool/smudge_strength", float(self.canvas.smudge_strength))
+        st.setValue("tool/eraser_mode", self.canvas.eraser_mode)
+        for field in ("smudge_finger", "sharpen_protect"):
+            st.setValue("tool/" + field, getattr(self.canvas, field))
+        for field in ("sharpen_strength", "sharpen_radius", "liquify_strength", "liquify_mode"):
+            st.setValue("tool/" + field, getattr(self.canvas, field))
 
     def _restore_tool_brushes(self):
         st = self._qsettings()
+        eraser_mode = st.value("tool/eraser_mode", "hard", type=str)
+        self.canvas.eraser_mode = eraser_mode if eraser_mode in ("hard", "soft", "paper") else "hard"
+        for field in ("smudge_finger", "sharpen_protect"):
+            default = getattr(self.canvas, field)
+            setattr(self.canvas, field, st.value("tool/" + field, default, type=bool))
         for attr in self.TOOL_BRUSH_ATTRS:
             b = getattr(self.canvas, attr, None)
             raw = st.value("tool/" + attr)
@@ -1929,7 +2051,7 @@ class MainWindow(QWidget):
             if isinstance(d, dict):
                 try:
                     loaded = Brush.from_dict(d)
-                    if attr == "eraser_brush":
+                    if attr == "eraser_brush" and eraser_mode == "hard" and not st.contains("tool/eraser_mode"):
                         for field in ("size", "opacity", "pressure_size", "pressure_opacity",
                                       "min_size", "min_opacity", "press_curve", "stabilize"):
                             setattr(b, field, getattr(loaded, field))
@@ -1942,6 +2064,15 @@ class MainWindow(QWidget):
         except (TypeError, ValueError):
             v = self.canvas.smudge_strength
         self.canvas.smudge_strength = max(0.06, min(1.0, v))
+        for field, maximum in (("sharpen_strength", 100), ("sharpen_radius", 12), ("liquify_strength", 100)):
+            try:
+                value = st.value("tool/" + field, getattr(self.canvas, field), type=int)
+                setattr(self.canvas, field, max(1, min(maximum, value)))
+            except (TypeError, ValueError):
+                pass
+        mode = st.value("tool/liquify_mode", "push", type=str)
+        if mode in LIQUIFY_MODES:
+            self.canvas.liquify_mode = mode
 
     def _bind_brush_panel(self, tool):
         """右侧「画笔」面板跟着当前工具走：橡皮 / 涂抹显示它们自己的参数。
@@ -1950,6 +2081,8 @@ class MainWindow(QWidget):
             self.brush_panel.bind(self.canvas.eraser_brush, False, "橡皮", simplified=True)
         elif tool == "smudge":
             self.brush_panel.bind(self.canvas.smudge_brush, False, "涂抹")
+        elif tool in ("sharpen", "liquify"):
+            self.brush_panel.bind(self.canvas.active_brush(), False, TOOL_NAMES[tool], simplified=True)
         else:
             self.brush_panel.bind(self.brush, True, "画笔")
 
@@ -2030,8 +2163,7 @@ class MainWindow(QWidget):
             self._set_brush_field("flow", v)
 
     def _set_hardness(self, v):
-        if self._tool_brush() is not self.canvas.eraser_brush:
-            self._set_brush_field("hardness", v)
+        self._set_brush_field("hardness", v)
 
     def _set_screen_dots(self, value):
         if not self._syncing_brush_sliders:
@@ -2233,6 +2365,7 @@ class MainWindow(QWidget):
         self.layers_panel.selectionChanged.connect(self._sync_layer_selection)
         self.canvas.layerPicked.connect(self._on_layer_picked)
         self.layers_panel.added.connect(self.layer_action)
+        self.layers_panel.exportRequested.connect(self.export_single_layer)
         self.layers_panel.hintRequested.connect(self.hint.setText)
         self.canvas.blocked.connect(lambda msg: self.hint.setText(msg))
         self.canvas.transformChanged.connect(self._on_transform_changed)
@@ -2268,7 +2401,7 @@ class MainWindow(QWidget):
 
     # 只有这些工具才算「要动内容」，切到它们才值得问一句要不要落地滤镜。
     # 抓手 / 吸管 / 选区这些只是看和量，弹框纯属打扰。
-    _CONTENT_TOOLS = ("brush", "eraser", "smudge", "bucket", "text")
+    _CONTENT_TOOLS = ("brush", "eraser", *RETOUCH_TOOLS, "bucket", "text")
 
     def _start_eyedropper_press(self, source):
         if self._eyedropper_press is None:
@@ -2322,6 +2455,8 @@ class MainWindow(QWidget):
             "brush": self.keys.hint("左键绘画 · 滚轮缩放 · 临时抓手", "临时抓手"),
             "eraser": "擦除当前图层像素 · 可配合选区限定范围",
             "smudge": "按住拖动把颜色抹开 · 力度越大带得越远",
+            "sharpen": "在局部涂刷增强细节 · 松手完成一笔",
+            "liquify": "拖动笔尖变形 · 松手完成一笔",
             "text": "在画布或画布外点一下就地打字 · Enter 换行 · Esc 落字 · ✓ 确认 / ✕ 取消",
             "bucket": "点击填充相近颜色区域（边缘自动消白边）",
             "eyedropper": self.keys.hint("点击取色 · 长按临时取色", "吸管"),
@@ -2344,7 +2479,8 @@ class MainWindow(QWidget):
         self.rotation_slider.setValue(round(angle))
         self.rotation_slider.blockSignals(was_blocked)
         self.rotation_slider.setToolTip(
-            f"当前角度 {angle:.1f}°\nAlt+滚轮旋转，" + self.keys.hint("回正", "重置画布旋转"))
+            f"当前角度 {angle:.1f}°\n在中间吸附到 0°，双击滑杆回正\nAlt+滚轮旋转，"
+            + self.keys.hint("回正", "重置画布旋转"))
         label = f"{z * 100:.0f}%" if z >= 0.1 else f"{z * 100:.1f}%"
         if abs(angle) >= 0.05:
             label += f"  ·  {angle:.1f}".removesuffix(".0") + "°"
@@ -2396,10 +2532,24 @@ class MainWindow(QWidget):
         self._sync_history()
         self._build_options()
         if active:
-            self.hint.setText("自由变换：框内拖动移动 · 拖角缩放（Shift 等比）· 框外旋转"
-                              "（Shift 15°）· Enter/双击应用 · Esc 取消")
+            self._show_tf_hint()
         else:
             self.canvas.setFocus()
+
+    def _set_transform_mode(self, mode):
+        self.canvas.tf_corner_mode = mode == "corner"
+        self.canvas.set_tf_mesh_mode(mode == "mesh")
+        self.canvas.setFocus()
+        self._show_tf_hint()
+
+    def _show_tf_hint(self):
+        if self.canvas.tf_mesh_mode:
+            self.hint.setText("网格变形：拖动任一内点或边点 · Enter 应用 · Esc 取消")
+        elif self.canvas.tf_corner_mode:
+            self.hint.setText("四角变形：独立拖动任意角点 · 框内移动 · Enter 应用 · Esc 取消")
+        else:
+            self.hint.setText("自由变换：框内移动 · 拖角缩放（Shift 等比）· 框外旋转"
+                              "（Shift 15°）· Enter 应用 · Esc 取消")
 
     def move_selection_to_layer(self):
         """把选区里的像素从「圈选区时那层」搬到当前图层，位置不变。
@@ -2571,6 +2721,7 @@ class MainWindow(QWidget):
 
     def _apply_doc(self, doc: Document, fit=False):
         """把某个文档接到画布/面板上（不动文档列表）。"""
+        self.canvas.finish_retouch()
         self.canvas.commit_float()
         self.canvas.commit_transform()
         self._finish_eyedropper_press()
@@ -2951,6 +3102,7 @@ class MainWindow(QWidget):
         self._add_doc(doc)
 
     def save_project(self):
+        self.canvas.finish_retouch()
         if not self.doc.path:
             return self.save_project_as()
         try:
@@ -2966,6 +3118,7 @@ class MainWindow(QWidget):
         return True
 
     def save_project_as(self):
+        self.canvas.finish_retouch()
         title = self.doc.title
         if title.lower().endswith(NATIVE_PROJECT_SUFFIXES):
             title = os.path.splitext(title)[0]
@@ -3005,6 +3158,39 @@ class MainWindow(QWidget):
             self.hint.setText(f"已导出 {os.path.basename(path)}")
         else:
             dialogs.tell(self, "导出失败", "无法写入文件。", kind="warning")
+
+    def export_single_layer(self, layer=None):
+        doc = self.doc
+        if layer is None:
+            if doc.active not in self.layers_panel.selected:
+                self.hint.setText("请先在图层面板选中一个像素图层")
+                return
+            layer = doc.layer
+        if layer is None or layer not in doc.layers:
+            return
+        name = "".join(c if c not in '<>:"/\\|?*' and ord(c) >= 32 else "_"
+                       for c in layer.name).strip(" .")[:120] or "未命名"
+        dialog = QFileDialog(self, "导出单个图层", os.path.dirname(doc.path or ""),
+                             "PNG 图片 (*.png)")
+        dialog.setAcceptMode(QFileDialog.AcceptSave)
+        dialog.setFileMode(QFileDialog.AnyFile)
+        dialog.setDefaultSuffix("png")
+        dialog.selectFile(f"图层 - {name}.png")
+        if dialog.exec() != QDialog.Accepted:
+            return
+        path = dialog.selectedFiles()[0]
+        if not path.lower().endswith(".png"):
+            dialogs.tell(self, "导出失败", "请使用 .png 文件扩展名。", kind="warning")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            saved = export_layer_png(doc, layer, path)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if saved:
+            self.hint.setText(f"已导出图层「{layer.name}」到 {os.path.basename(path)}")
+        else:
+            dialogs.tell(self, "导出失败", "无法写入 PNG 文件。", kind="warning")
 
     def export_psd_file(self):
         """导出 Photoshop 工程：图层顺序 / 位置 / 可见性 / 不透明度都保留。"""
@@ -3175,6 +3361,9 @@ class MainWindow(QWidget):
             self.hint.setText(f"已把{what}原位移到「{name}」")
 
     def undo(self):
+        if self.canvas._retouch is not None:
+            self.canvas.finish_retouch(cancel=True)
+            return
         if self._filter_state is not None:
             # 预览只是挂在图层上的临时效果，撤销栈里没有它。
             # 直接 doc.undo() 会去撤上一条编辑，而预览还留在画面上，看着就是「撤不回去」。
@@ -3261,19 +3450,7 @@ class MainWindow(QWidget):
                                           "，按原位放置" if same else "，居中放置"))
 
     # ------------------------------------------------------------ 滤镜（预览 → 应用）
-    def _filter_target(self, doc, layer):
-        """要处理的矩形 + 是不是只处理选区。"""
-        if doc.has_selection():
-            r = doc.selection.boundingRect().toAlignedRect().intersected(
-                QRect(0, 0, layer.image.width(), layer.image.height()))
-            return r, True
-        return QRect(0, 0, layer.image.width(), layer.image.height()), False
-
     def open_filter(self, key: str):
-        """打开滤镜预览：画布上直接看到效果，选项栏给滑杆 + 醒目的「应用」。
-
-        预览期间**不改撤销栈**，点「应用」才真正写进图层 —— 所以「取消」是干净的。
-        """
         key = filters.resolve(key)
         if key is None:
             self.hint.setText("未知滤镜")
@@ -3281,123 +3458,143 @@ class MainWindow(QWidget):
         self.canvas.commit_float()
         self.canvas.commit_transform()
         doc = self.doc
-        layer = doc.layer
-        if layer is None:
-            return
-        if doc.is_locked(layer):
-            self.hint.setText("「%s」已锁定，先解锁再用滤镜" % layer.name)
-            return
-        if self._filter_state is not None:
-            # 已经在预览：**换滤镜不落地**，只换参数，仍基于同一份原始图像重新预览。
-            # 以前这里会自动 _filter_apply()，用户根本没点「应用」就被写进图层了，
-            # 于是多个滤镜层层叠加，越看越怪。
-            st = self._filter_state
+        st = self._filter_state
+        if st is not None:
             if st["key"] == key:
-                return                       # 同一个滤镜，别把参数重置了
-            st["key"] = key
-            st["params"] = filters.default_params(key)
-            self._filter_refresh()
-            self._build_options()
-            self.hint.setText(
-                "滤镜「%s」预览中：拖滑杆看效果，点「应用」落地，Esc / 取消 放弃"
-                % filters.label_for(key))
-            return
-        r, in_sel = self._filter_target(doc, layer)
-        if r.isEmpty():
-            self.hint.setText("选区是空的，没有可处理的像素")
-            return
-        # base 是「这次预览的原始底图」，换滤镜时一直用它，保证不叠加
-        self._filter_state = {
-            "key": key,
-            "params": filters.default_params(key),
-            "base": {
-                "layer": layer,
-                "rect": r,
-                "in_sel": in_sel,
-                "before": QImage(layer.image),
-            },
-        }
-        self._filter_refresh()
+                return
+            st["key"], st["params"] = key, filters.default_params(key)
+        else:
+            selection, _ = doc.selection_state()
+            rect = doc.snap()
+            if selection is not None:
+                rect = rect.intersected(selection.boundingRect().toAlignedRect())
+            if rect.isEmpty():
+                self.hint.setText("选区是空的，没有可处理的像素")
+                return
+            targets = [{"layer": layer, "before": QImage(layer.image)}
+                       for layer in doc.layers if not doc.is_locked(layer)]
+            if not targets:
+                self.hint.setText("没有可处理的未锁定像素图层")
+                return
+            base = next((target for target in targets if target["layer"] is doc.layer), None)
+            st = self._filter_state = {
+                "key": key, "params": filters.default_params(key), "base": base,
+                "targets": targets, "rect": rect, "selection": selection, "all": base is None,
+            }
+        self._filter_timer.stop()
         self._build_options()
-        self.hint.setText(
-            "滤镜「%s」预览中：拖滑杆看效果，点「应用」落地，Esc / 取消 放弃"
-            % filters.label_for(key))
+        self.hint.setText(f"「{filters.label_for(key)}」预览中")
+        self._filter_refresh()
 
     def _filter_param(self, name: str, value: int):
         st = self._filter_state
-        if st is None:
-            return
-        st["params"][name] = value
-        # 拖滑杆时合并重算：每 80ms 最多算一次，不然大画布上会卡手
-        if not self._filter_timer.isActive():
-            self._filter_timer.start()
+        if st is not None:
+            st["params"][name] = value
+            if not self._filter_timer.isActive():
+                self._filter_timer.start()
 
-    def _filter_refresh(self):
-        """按当前参数重算预览，直接写进图层图像（合成 / 图层顺序 / 洋葱皮都对）。"""
+    def _filter_scope(self, all_layers):
+        st = self._filter_state
+        if st is None or (not all_layers and st["base"] is None):
+            return
+        st["all"] = all_layers
+        self._filter_timer.stop()
+        self._filter_refresh()
+
+    def _filter_result(self, st, target, preview_limit):
+        key, rect = st["key"], st["rect"]
+        before = target["before"]
+        # Include neighbors outside the selection. The maximum Gaussian radius
+        # is 30, and 64 pixels cover the support of its three box passes.
+        context = rect.adjusted(-64, -64, 64, 64).intersected(before.rect())
+        params = st["params"].copy()
+        if key == "line_art":
+            if "paper" not in target:
+                target["paper"] = not filters.has_transparency(before)
+            params["paper"] = target["paper"]
+        long_edge = max(context.width(), context.height())
+        reduced = bool(preview_limit and long_edge > preview_limit)
+        if reduced:
+            scale = preview_limit / long_edge
+            if "blur_preview" not in target or target["blur_preview"][0] != preview_limit:
+                src = before if context == before.rect() else before.copy(context)
+                target["blur_preview"] = (preview_limit, src.scaled(
+                    QSize(preview_limit, preview_limit), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            src = target["blur_preview"][1]
+            params["radius"] *= scale
+        else:
+            src = before if context == before.rect() else before.copy(context)
+        out = filters.apply_filter(key, src, **params)
+        if out is None or out.isNull() or out.size() != src.size():
+            raise ValueError("输出图像无效")
+        out.convertTo(QImage.Format_ARGB32_Premultiplied)
+        if not reduced and st["selection"] is None:
+            return out
+        image = QImage(before)
+        p = QPainter(image)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        if st["selection"] is not None:
+            p.setClipPath(st["selection"])
+        p.setRenderHint(QPainter.SmoothPixmapTransform, reduced)
+        p.drawImage(QRectF(context), out, QRectF(out.rect()))
+        p.end()
+        return image
+
+    def _filter_refresh(self, *, full=False):
         st = self._filter_state
         if st is None:
             return
-        base = st["base"]
-        layer, r, in_sel = base["layer"], base["rect"], base["in_sel"]
-        # 处理区域往外扩一圈再裁回来：模糊 / 像素化需要「选区外的邻居像素」，
-        # 直接拿选区大小去算，边界会被边缘延拓污染，出现一圈明显的接缝方框。
-        full = QRect(0, 0, layer.image.width(), layer.image.height())
-        pad = 48
-        big = r.adjusted(-pad, -pad, pad, pad).intersected(full)
-        src = base["before"] if big == full else base["before"].copy(big)
-        # 注意：**不要**为了快而「降采样算完再放大回来」。
-        # 放大回来的采样网格有半像素偏移，原图那圈半透明边就会在某一侧露出
-        # 1~2px 的原始颜色（放大到 200%+ 看得非常明显）。
-        # 宁可慢一点，靠 80ms 防抖控制频率。
-        params = st["params"].copy()
+        targets = st["targets"] if st["all"] else [st["base"]]
+        # Keep the drag cost bounded on large documents and across many layers.
+        preview_limit = 0
+        if not full and st["key"] == "blur" and self.canvas.zoom < 1:
+            visible_count = sum(self.doc.layer_state(t["layer"])[0] for t in targets)
+            preview_limit = max(256, round(850 / max(1, visible_count) ** .5))
+        signature = (st["key"], st["params"].copy(), st["all"], preview_limit, full)
+        if signature == st.get("rendered"):
+            return True
+        results = []
         try:
-            if st["key"] == "line_art":
-                if "paper" not in base:
-                    base["paper"] = not filters.has_transparency(base["before"])
-                params["paper"] = base["paper"]
-            out = filters.apply_filter(st["key"], src, **params)
-        except Exception as exc:                 # 滤镜出错不该把画布弄坏
-            self.hint.setText("滤镜失败：%s" % exc)
-            return
-        if out is None or out.isNull() or out.size() != src.size():
-            return
-        out.convertTo(QImage.Format_ARGB32_Premultiplied)
-        if not in_sel:
-            layer.image = out
-        else:
-            img = QImage(base["before"])
-            p = QPainter(img)
-            # 用 Source 替换透明区域，避免原有色块从线稿底下透出。
-            p.setCompositionMode(QPainter.CompositionMode_Source)
-            p.setClipPath(self.doc.selection)
-            p.drawImage(r, out, r.translated(-big.topLeft()))
-            p.end()
-            layer.image = img
-        layer.touch()
-        self.doc.recompose(r)
+            for target in targets:
+                layer = target["layer"]
+                if not full and not self.doc.layer_state(layer)[0]:
+                    continue
+                if "has_content" not in target:
+                    target["has_content"] = image_has_content(target["before"])
+                if target["has_content"]:
+                    results.append((target, self._filter_result(st, target, preview_limit)))
+        except (ValueError, RuntimeError, MemoryError) as exc:
+            self.hint.setText(f"滤镜失败　{exc}")
+            return False
+        for target in st.get("previewed", []):
+            target["layer"].image = QImage(target["before"])
+            target["layer"].touch()
+        for target, image in results:
+            target["layer"].image = image
+            target["layer"].touch()
+        st["previewed"] = [target for target, _ in results]
+        st["rendered"] = signature
+        self.doc.recompose(st["rect"])
         self.canvas.update()
-        st["applied_params"] = st["params"].copy()
-        st["applied_key"] = st["key"]
         return True
 
     def _filter_apply(self):
         st = self._filter_state
-        if st is None:
+        if st is None or not self._filter_refresh(full=True):
             return
-        if (st.get("applied_params") != st["params"] or st.get("applied_key") != st["key"]):
-            if not self._filter_refresh():
-                return
         self._filter_state = None
         self._filter_timer.stop()
-        base = st["base"]
-        layer, r = base["layer"], base["rect"]
-        before = base["before"].copy(r)
-        after = layer.image.copy(r)
-        layer.has_content = True
-        self.doc.push(PixelEdit(layer, r, before, after))
+        label = filters.label_for(st["key"])
+        results = [(target["layer"], target["before"], QImage(target["layer"].image))
+                   for target in st["previewed"] if target["layer"].image != target["before"]]
+        if results:
+            for layer, _, _ in results:
+                layer.has_content = True
+            self.doc.push(FilterEdit(results, st["rect"], label))
         self._build_options()
+        self.layers_panel.refresh()
         self._sync_history()
-        self.hint.setText("已应用「%s」　Ctrl+Z 可撤销" % filters.label_for(st["key"]))
+        self.hint.setText(f"已应用「{label}」到 {len(results)} 个图层" if results else "滤镜没有改变像素")
 
     def _filter_cancel(self):
         st = self._filter_state
@@ -3405,10 +3602,10 @@ class MainWindow(QWidget):
             return
         self._filter_state = None
         self._filter_timer.stop()
-        base = st["base"]
-        base["layer"].image = base["before"]   # 预览直接改的是图层图，还原就干净了
-        base["layer"].touch()
-        self.doc.recompose()
+        for target in st.get("previewed", []):
+            target["layer"].image = QImage(target["before"])
+            target["layer"].touch()
+        self.doc.recompose(st["rect"])
         self.canvas.update()
         self._build_options()
         self.hint.setText("已放弃滤镜")
@@ -3476,10 +3673,13 @@ class MainWindow(QWidget):
             self._opt_slider(label, lo, hi, cur, "",
                              lambda v, n=name: self._filter_param(n, v), width=150)
 
+        scope = QCheckBox("应用所有图层")
+        scope.setToolTip("逐层处理未锁定的像素图层，包括隐藏层。有选区时仅处理选区内。")
+        scope.setChecked(st["all"])
+        scope.setEnabled(st["base"] is not None)
+        scope.toggled.connect(self._filter_scope)
+        self.options_layout.addWidget(scope)
         self.options_layout.addStretch(1)
-        tip = QLabel("拖滑杆看预览 · 应用后才写进图层")
-        bind_style(tip, lambda: ("color: %s; font-size: 10px;" % C.TEXT_FAINT))
-        self.options_layout.addWidget(tip)
 
         b_cancel = QPushButton("取消")
         b_cancel.setFixedHeight(24)
@@ -3751,10 +3951,10 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------ 自由变换
     def free_transform(self):
+        if self._filter_state is not None and self._filter_guard() != "none":
+            return
         if self.canvas.begin_transform():
             self.canvas.setFocus()
-            self.hint.setText("自由变换：拖角缩放（Shift 等比）· 框内移动 · 框外旋转（Shift 15°）"
-                              "· Enter 应用 · Esc 取消")
 
     # ------------------------------------------------------------ 视图
     def fit_view(self):
@@ -3822,6 +4022,9 @@ class MainWindow(QWidget):
         self.color_panel.set_collapsed(False)
         self.brush_panel.set_collapsed(False)
         self.preset_bar.set_collapsed(False)
+        if self.brush_panel._scroll is not None:
+            self.brush_panel._scroll.verticalScrollBar().setValue(0)
+        self.sym_panel._cap_content_height()
         for sp in (self.main_split, self.dock_split,
                    self.top_split, self.left_split, self.canvas_split):
             if sp is not None:
@@ -3855,12 +4058,14 @@ class MainWindow(QWidget):
         in_progress = (self._filter_state is not None
                        or self.layers_panel._opacity_edit is not None or canvas.has_transform()
                        or canvas.has_float() or canvas.has_text()
-                       or canvas._stroke is not None or canvas._smudge is not None
+                       or canvas._stroke is not None or canvas._smudge is not None or canvas._retouch is not None
                        or canvas._move is not None or canvas._text_move is not None)
         return (doc for doc in self.docs if doc is not self.doc or not in_progress)
 
     def apply_preferences(self, prefs):
         self.preferences, self.keys = prefs, prefs.keys
+        self.canvas.set_refresh_mode(prefs.canvas_refresh)
+        self.color_panel.set_picker_style(prefs.color_picker)
         autosave_service().configure(prefs.autosave_enabled, prefs.autosave_minutes,
                                      prefs.project_history_enabled)
         for doc in self.docs:
@@ -3951,6 +4156,7 @@ class MainWindow(QWidget):
             return True
         tool_keys = {
             "移动图层": "move", "画笔": "brush", "橡皮": "eraser", "涂抹": "smudge",
+            "锐化": "sharpen", "液化": "liquify",
             "填充": "bucket", "矩形选框": "marquee", "椭圆选框": "ellipse",
             "套索": "lasso", "矩形工具": "rect", "文字": "text", "抓手": "hand",
         }

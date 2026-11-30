@@ -13,6 +13,7 @@
 """
 
 from PySide6.QtGui import QImage
+from PIL import Image, ImageFilter
 
 from lazynp import np
 
@@ -78,14 +79,16 @@ def _to_gray(arr, v):
 
 
 # ---------------------------------------------------------------- 滤镜
-def gaussian_blur(img: QImage, radius: int = 4) -> QImage:
-    """高斯模糊：三次方框模糊近似（中心极限定理），够快也够像。"""
-    arr = _to_arr(img)
-    # 三次方框 ≈ 高斯，等效 σ ≈ r·√3；这里让滑杆数值大致等于可见半径
-    r = max(1, int(round(max(1, int(radius)) / 3.0)))
-    for _ in range(3):
-        arr = _box(arr, r)
-    return _from_arr(arr)
+def gaussian_blur(img: QImage, radius: float = 4) -> QImage:
+    """Blur premultiplied channels together to keep transparent edges saturated."""
+    src = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    w, h = src.width(), src.height()
+    # Treat the BGRA bytes as four independent channels. Gaussian blur treats
+    # them identically, so the conversion needs no channel swap.
+    raster = Image.frombytes("RGBA", (w, h), src.constBits().tobytes(),
+                             "raw", "RGBA", src.bytesPerLine())
+    out = raster.filter(ImageFilter.GaussianBlur(max(.12, radius / 1.75))).tobytes()
+    return QImage(out, w, h, w * 4, QImage.Format_ARGB32_Premultiplied).copy()
 
 
 def pixelate(img: QImage, size: int = 10) -> QImage:
@@ -186,6 +189,63 @@ def line_art(img: QImage, strength: int = 60, *, paper=None) -> QImage:
 
 
 # ---------------------------------------------------------------- 注册表
+def _color_adjustment(img, operation, pad=0):
+    """Work in bounded tiles, preserving the original coverage at transparent edges."""
+    source = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    w, h = source.width(), source.height()
+    pixels = np.frombuffer(source.constBits(), dtype=np.uint8).reshape(h, w, 4)
+    output = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+    if output.isNull():
+        raise MemoryError("无法分配滤镜结果")
+    dest = np.frombuffer(output.bits(), dtype=np.uint8).reshape(h, w, 4)
+    for y in range(0, h, 512):
+        top, bottom = max(0, y - pad), min(h, y + 512)
+        for x in range(0, w, 512):
+            left, right = max(0, x - pad), min(w, x + 512)
+            tile = pixels[top:min(h, bottom + pad), left:min(w, right + pad)].astype(np.float32)
+            alpha = tile[..., 3:4]
+            straight = tile[..., :3] * (255 / np.maximum(1, alpha))
+            adjusted = operation(straight, tile)
+            rect = np.s_[y - top:bottom - top, x - left:right - left]
+            dest[y:bottom, x:right, :3] = np.rint(np.clip(adjusted[rect], 0, 255)
+                                                  * alpha[rect] / 255).astype(np.uint8)
+            dest[y:bottom, x:right, 3] = pixels[y:bottom, x:right, 3]
+    return output
+
+
+def sharpen(img, strength=60, radius=2):
+    strength = max(0, min(300, int(strength))) / 100
+    radius = max(1, min(12, int(radius)))
+
+    def unsharp(color, premultiplied):
+        blurred = _box(premultiplied, radius)
+        neighbor = blurred[..., :3] * (255 / np.maximum(blurred[..., 3:4], .01))
+        return color + (color - neighbor) * strength
+
+    return _color_adjustment(img, unsharp, pad=radius)
+
+
+def brightness_contrast(img, brightness=0, contrast=0):
+    return _color_adjustment(img, lambda color, _: (
+        (color - 127.5) * (1 + contrast / 100) + 127.5 + brightness * 2.55))
+
+
+def saturation(img, amount=20):
+    def adjust(color, _):
+        luma = (color[..., 0] * .114 + color[..., 1] * .587 + color[..., 2] * .299)[..., None]
+        return luma + (color - luma) * (1 + amount / 100)
+    return _color_adjustment(img, adjust)
+
+
+def sepia(img, strength=60):
+    def adjust(color, _):
+        b, g, r = (color[..., i] for i in range(3))
+        tinted = np.stack((.272*r + .534*g + .131*b, .349*r + .686*g + .168*b,
+                           .393*r + .769*g + .189*b), axis=2)
+        return color + (tinted - color) * (strength / 100)
+    return _color_adjustment(img, adjust)
+
+
 # (key, 显示名, 函数, 参数定义)
 FILTERS = (
     ("blur", "高斯模糊", gaussian_blur,
@@ -196,6 +256,12 @@ FILTERS = (
      (("contrast", "对比度", 30, 300, 100),)),
     ("line_art", "线稿", line_art,
      (("strength", "强度", 1, 100, 60),)),
+    ("sharpen", "锐化", sharpen,
+     (("strength", "强度", 0, 300, 60), ("radius", "半径", 1, 12, 2))),
+    ("brightness_contrast", "亮度／对比度", brightness_contrast,
+     (("brightness", "亮度", -100, 100, 0), ("contrast", "对比度", -100, 100, 0))),
+    ("saturation", "饱和度", saturation, (("amount", "饱和度", -100, 100, 20),)),
+    ("sepia", "棕褐色", sepia, (("strength", "强度", 0, 100, 60),)),
 )
 
 _BY_KEY = {k: f for k, _n, f, _p in FILTERS}
@@ -215,7 +281,8 @@ def resolve(key_or_label: str):
     """
     if key_or_label in _BY_KEY:
         return key_or_label
-    for k, n in _LABEL.items():
+    for k in _BY_KEY:
+        n = _LABEL[k]
         if n == key_or_label:
             return k
     return None

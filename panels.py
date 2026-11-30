@@ -9,19 +9,21 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QGuiApplication,
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLayout, QLineEdit, QMenu,
-                               QScrollArea, QSizePolicy, QToolButton, QVBoxLayout,
+                               QScrollArea, QSizePolicy, QSlider, QToolButton, QVBoxLayout,
                                QWidget)
 
 import brushes
 import dialogs
 import icons
+from color_picker import ColorWheel, format_rgb, parse_rgb
+from layer_blend import BLEND_MODES
 from brush_thumbs import popup_pixmap, thumb_pixmap
 from brushes import (USER_GROUP, all_groups, builtin_origin, export_brush,
                      export_group as export_group_file, import_pack, load_library,
                      save_library)
 from core import (KIND_NAMES, MAX_LAYERS, SYM_NAMES, Brush, StructEdit,
                   TextEdit)
-from theme import chroma, C, hex_str, bind_style
+from theme import chroma, C, hex_str, bind_style, bind_surface
 
 
 # ---------------------------------------------------------------- 基础件
@@ -42,7 +44,7 @@ class Section(QFrame):
 
         head = QWidget()
         head.setFixedHeight(24)
-        bind_style(head, lambda: (f"background: {C.TAB_STRIP};"))
+        bind_surface(head, "TAB_STRIP")
         hl = QHBoxLayout(head)
         hl.setContentsMargins(8, 0, 6, 0)
         hl.setSpacing(4)
@@ -88,7 +90,7 @@ class Section(QFrame):
         # 用 ID 选择器只给面板底板上色，避免样式级联到子控件
         # （否则图层行自绘的背景上会浮出一块块标签底色）
         self.body.setObjectName("panelBody")
-        bind_style(self.body, lambda: (f"QWidget#panelBody {{ background: {C.CARD}; }}"))
+        bind_surface(self.body, "CARD")
         self.body_layout = QVBoxLayout(self.body)
         self.body_layout.setContentsMargins(9, 6, 9, 7)
         self.body_layout.setSpacing(6)
@@ -567,7 +569,7 @@ class SVSquare(QWidget):
         self.s = 1.0
         self.v = 1.0
         self._grad = None
-        self.setMinimumHeight(110)          # 默认就大一点：取色主要看这块
+        self.setMinimumHeight(52)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setCursor(Qt.CrossCursor)
 
@@ -820,7 +822,8 @@ class ColorPanel(Section):
     colorChanged = Signal(QColor)
 
     def __init__(self, parent=None):
-        super().__init__("颜色", parent, scroll=True)
+        super().__init__("颜色", parent)
+        self.body_layout.setSpacing(4)
         self.color = QColor(20, 20, 20)
         self._h = 0.0
         self._s = 1.0
@@ -837,6 +840,17 @@ class ColorPanel(Section):
         row.addWidget(self.hue)
         self.body_layout.addLayout(row)
 
+        self.wheel = ColorWheel()
+        self.wheel.changed.connect(self._from_wheel)
+        self.body_layout.addWidget(self.wheel)
+        self.brightness = QSlider(Qt.Horizontal)
+        self.brightness.setFixedHeight(16)
+        self.brightness.setRange(0, 1000)
+        self.brightness.setAccessibleName("圆盘明度")
+        self.brightness.setToolTip("明度")
+        self.brightness.valueChanged.connect(lambda value: self._from_sv(self._s, value / 1000))
+        self.body_layout.addWidget(self.brightness)
+
         line = QHBoxLayout()
         line.setSpacing(5)
         self.fg = QToolButton()
@@ -846,11 +860,16 @@ class ColorPanel(Section):
         self.fg.paintEvent = self._paint_fg
         line.addWidget(self.fg)
 
-        self.hex = QLineEdit("#141414")
-        self.hex.setFixedHeight(24)
-        self.hex.setMaxLength(7)
-        self.hex.editingFinished.connect(self._from_hex)
-        line.addWidget(self.hex, 1)
+        self.rgb = QLineEdit()
+        self.rgb.setFixedHeight(24)
+        self.rgb.setMaxLength(32)
+        self.rgb.setAccessibleName("RGB 色值")
+        self.rgb.setToolTip("输入红、绿、蓝三项，每项 0–255")
+        self.rgb.editingFinished.connect(self._from_rgb)
+        line.addWidget(self.rgb, 1)
+        label = QLabel("RGB")
+        bind_style(label, lambda: f"color: {C.TEXT_DIM}; background: transparent;")
+        line.addWidget(label)
         self.body_layout.addLayout(line)
 
         self.swatches = SwatchGrid()
@@ -878,7 +897,7 @@ class ColorPanel(Section):
         rec_row.addWidget(self.recent, 1)
         self.body_layout.addLayout(rec_row)
         self.colorChanged.connect(self._note_recent)
-
+        self.set_picker_style("square")
         self._sync_widgets()
 
     # -- 最近使用
@@ -923,23 +942,16 @@ class ColorPanel(Section):
         self.sv.set_hue(self._h)
         self.sv.set_sv(self._s, self._v)
         self.hue.set_hue(self._h)
-        self.hex.setText(hex_str(self.color).lower())
+        self.wheel.set_hsv(self._h, self._s, self._v)
+        self.brightness.setValue(round(self._v * 1000))
+        self.rgb.setText(format_rgb(self.color))
         self._updating = False
         self.fg.update()
 
     def _from_sv(self, s, v):
         if self._updating:
             return
-        self._s, self._v = s, v
-        self.sv.set_hue(self._h)
-        self.hue.set_hue(self._h)
-        c = QColor.fromHsvF(self._h, s, v)
-        self.color = c
-        self._updating = True
-        self.hex.setText(hex_str(c).lower())
-        self._updating = False
-        self.fg.update()
-        self.colorChanged.emit(QColor(c))
+        self.set_color(QColor.fromHsvF(self._h, s, v))
 
     def _from_hue(self, h):
         if self._updating:
@@ -951,27 +963,40 @@ class ColorPanel(Section):
             # 黑色/深灰：给足饱和度和亮度，拖色相就能直接看到那个颜色
             self._s = 1.0
             self._v = max(self._v, 0.65)
-        self.sv.set_hue(h)
-        self.sv.set_sv(self._s, self._v)
-        c = QColor.fromHsvF(h, self._s, self._v)
-        self.color = c
-        self._updating = True
-        self.hex.setText(hex_str(c).lower())
-        self._updating = False
-        self.fg.update()
-        self.colorChanged.emit(QColor(c))
+        self._from_sv(self._s, self._v)
 
-    def _from_hex(self):
+    def _from_wheel(self, h, s, v):
+        self._h = h
+        self._from_sv(s, v)
+
+    def set_picker_style(self, style):
+        self.sv.setVisible(style == "square")
+        self.hue.setVisible(style == "square")
+        self.wheel.setVisible(style != "square")
+        self.wheel.mode = style if style != "square" else "triangle"
+        self.wheel.update()
+        self.brightness.setVisible(style == "disc")
+        self.body_layout.invalidate()
+        self._outer.invalidate()
+        self._min_h = self.body_layout.minimumSize().height() + 25
+        if not self._collapsed:
+            self.setMinimumHeight(self._min_h)
+
+    def preferred_height(self, available):
+        self.body_layout.activate()
+        controls = self._min_h - (self.sv.minimumHeight() if not self.sv.isHidden()
+                                  else self.wheel.minimumHeight())
+        picker = max(74, min(174, round(available * .19)))
+        return controls + picker
+
+    def _from_rgb(self):
         if self._updating:
             return
-        t = self.hex.text().strip()
-        if not t.startswith("#"):
-            t = "#" + t
-        c = QColor(t)
-        if c.isValid():
+        c = parse_rgb(self.rgb.text())
+        if c is not None:
             self.set_color(c)
         else:
-            self.hex.setText(hex_str(self.color).lower())
+            self.rgb.setText(format_rgb(self.color))
 
     def set_color(self, c: QColor):
         self.color = QColor(c)
@@ -1049,12 +1074,13 @@ class PresetChip(QWidget):
         self.idx = -1               # 在 panel.presets 里的下标（分类筛选后不再是行号）
         self.setFixedSize(self.W, self.H)
         self.setCursor(Qt.PointingHandCursor)
-        self.refresh_tooltip()
+        self.refresh_accessibility()
 
-    def refresh_tooltip(self):
+    def refresh_accessibility(self):
         b = self.brush
-        self.setToolTip(
-            f"画笔：{b.name}\n分类：{b.group} · 笔型：{KIND_NAMES.get(b.kind, b.kind)}\n"
+        self.setAccessibleName(b.name)
+        self.setAccessibleDescription(
+            f"分类：{b.group} · 笔型：{KIND_NAMES.get(b.kind, b.kind)}\n"
             f"{brushes.brush_description(b)}\n大小：{b.size:g} px")
 
     def paintEvent(self, e):
@@ -1696,7 +1722,7 @@ class PresetBar(Section):
             self.rebuild()
         for chip in self.chips:
             if isinstance(chip, PresetChip):
-                chip.refresh_tooltip()
+                chip.refresh_accessibility()
         self.set_current(self.panel.current)
 
     def select_chip(self, chip):
@@ -1734,6 +1760,9 @@ _PARAM_TIPS = {
 class BrushPanel(Section):
     changed = Signal()
     presetChanged = Signal()
+
+    def default_height(self):
+        return max(150, 25 + 13 + 24 + self.s_stab.sizeHint().height() + 44 + 30)
 
     # 参数分组：照原版 PhotoCraft 的「画笔设置」分区（笔尖 / 形状动态 / 传递 / 纹理 / 颜色动态 / 笔锋）
     # (属性, 显示名, 最小, 最大, 后缀, 是百分比)
@@ -1835,11 +1864,7 @@ class BrushPanel(Section):
         # ---- 抖动修正（一根滑杆搞定「手抖」和「画不直」） ----
         self.s_stab = LabeledSlider("抖动修正", 0, 100, int(round(brush.stabilize * 100)), " %")
         self.s_stab.setToolTip(
-            "往右拖：手抖被吃掉，线更直更顺。\n"
-            "原理是「绳子牵引」——笔尖在几像素内乱抖时笔迹不动，只有拉出一定距离才跟上，\n"
-            "所以画长直线特别明显。0% 完全跟手，100% 最稳（急转弯会略微迟钝）。\n"
-            "60% 以上还会自动「拉直线」：本来就画得比较直的笔迹会被吸附成真正的直线，\n"
-            "画弯的地方不受影响。画细节用小值，画长线 / 勾线用 60% 以上。")
+            "数值越高，笔迹越平滑。慢速微动会加强修正，快速运笔会更快跟上。")
         self.s_stab.valueChanged.connect(self._apply)
         self._track_drag(self.s_stab)
         self.sliders["stabilize"] = self.s_stab
@@ -1864,11 +1889,7 @@ class BrushPanel(Section):
             cb.toggled.connect(self._apply)
         self.body_layout.addWidget(self.cb_psize)
         self.body_layout.addWidget(self.cb_popacity)
-        # 压感两个开关上移到「笔型」下面：面板被分栏压矮时也能一眼看到，
-        # 不会像之前那样藏在抖动修正后面，看起来像「压感功能不见了」。
-        for offset, cb in enumerate((self.cb_psize, self.cb_popacity)):
-            self.body_layout.removeWidget(cb)
-            self.body_layout.insertWidget(2 + offset, cb)
+        # 抖动修正放在笔型下面，窄工作区也能直接调节。
 
         # ---- 参数（分组，可折叠；默认只展开笔尖形状） ----
         self.param_groups = {}
@@ -2260,7 +2281,8 @@ class BrushPanel(Section):
         source = Brush(name="自定义画笔", group=USER_GROUP) if create else self.presets[index]
         window = self.window()
         color = QColor(getattr(getattr(window, "canvas", None), "color", QColor("#202020")))
-        dlg = BrushStudio(source, color, self.GROUPS, _PARAM_TIPS, create, self)
+        dlg = BrushStudio(source, color, self.GROUPS, _PARAM_TIPS, create, self,
+                          categories=(*brushes.GROUPS, *self.groups()))
         result = dlg.exec()
         draft = dlg.draft
         name = dlg.name_edit.text().strip()
@@ -2268,6 +2290,8 @@ class BrushPanel(Section):
         dlg.deleteLater()
         if result not in (BrushStudio.SAVE_NEW, BrushStudio.APPLY):
             return
+        draft.group = brushes.brush_group(group)
+        changed_group = draft.group != source.group
         if result == BrushStudio.SAVE_NEW:
             base = name or "自定义画笔"
             used = {b.name for b in self.presets}
@@ -2276,9 +2300,6 @@ class BrushPanel(Section):
             while draft.name in used:
                 draft.name = f"{base} {number}"
                 number += 1
-            draft.group = USER_GROUP if group in (
-                "", brushes.FAVORITE_GROUP, brushes.RECENT_GROUP, brushes.BUILTIN_GROUP
-            ) else group
             self.presets.append(draft)
             index = len(self.presets) - 1
         else:
@@ -2289,7 +2310,7 @@ class BrushPanel(Section):
             preset.apply_from(draft)
         self.select_for_paint(index, remember=False)
         if self.bar is not None:
-            if result == BrushStudio.SAVE_NEW:
+            if result == BrushStudio.SAVE_NEW or changed_group:
                 self.bar.show_added([index])
             else:
                 self.bar.refresh_current()
@@ -2430,7 +2451,7 @@ class BrushPanel(Section):
         known_groups = set(self.groups())
         custom_groups = self.meta.setdefault("groups", [])
         for b in items:
-            b.group = group or (b.group.strip() if isinstance(b.group, str) else "") or USER_GROUP
+            b.group = brushes.brush_group(group or b.group)
             if b.group not in known_groups:
                 custom_groups.append(b.group)
                 known_groups.add(b.group)
@@ -2475,8 +2496,8 @@ class SymmetryPanel(Section):
 
         # 标题条左侧加个对称图标：一排面板里一眼就能认出这一栏
         self.head_icon = QLabel()
-        self.head_icon.setPixmap(icons.pixmap("symmetry", C.TEXT_DIM, 13, 1.8))
-        self.head_icon.setFixedWidth(15)
+        self.head_icon.setAlignment(Qt.AlignCenter)
+        self.head_icon.setFixedSize(16, 16)
         self.head_layout.insertWidget(0, self.head_icon)
 
         self.state_label = QLabel("关闭")
@@ -2583,7 +2604,7 @@ class SymmetryPanel(Section):
         super().set_collapsed(on)
         if not on:
             self._cap_content_height()
-            QTimer.singleShot(0, self._cap_content_height)
+            QTimer.singleShot(0, self, self._cap_content_height)
 
     # ---------------------------------------------------------- 交互
     def _set_mode(self, key):
@@ -2632,8 +2653,8 @@ class SymmetryPanel(Section):
         bind_style(self.state_label, lambda on=on: (f"color: {C.ACCENT if on else C.TEXT_FAINT}; font-size: 9px;"
             + (" font-weight: bold;" if on else "")))
         bind_style(self.title_label, lambda on=on: (f"color: {C.TEXT if on else C.TEXT_DIM};"))
-        self.head_icon.setPixmap(
-            icons.pixmap("symmetry", C.ACCENT if on else C.TEXT_DIM, 13, 1.8))
+        self.head_icon.setPixmap(icons.icon("symmetry", C.ACCENT if on else C.TEXT_DIM, 14)
+                                 .pixmap(QSize(14, 14), self.head_icon.devicePixelRatioF()))
         self._syncing = False
 
 
@@ -3107,6 +3128,7 @@ class TextRow(QWidget):
 class LayersPanel(QWidget):
     changed = Signal()
     added = Signal(int)
+    exportRequested = Signal(object)
     hintRequested = Signal(str)
     activeChanged = Signal()
     selectionChanged = Signal()
@@ -3115,7 +3137,8 @@ class LayersPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        bind_style(self, lambda: (f"background: {C.DOCK};"))
+        self.setObjectName("layersPanel")
+        bind_style(self, lambda: f"QWidget#layersPanel {{ background: {C.DOCK}; }}")
         self.setFocusPolicy(Qt.ClickFocus)
         self.doc = None
         self.controller = None
@@ -3144,7 +3167,6 @@ class LayersPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # 顶部：只有不透明度（混合模式按需求已整体移除）
         top = Section("图层")
         # 洋葱皮：多层文档里专注当前这一层，其余层压暗（纯显示，不影响导出）
         self.onion_btn = QToolButton()
@@ -3171,7 +3193,7 @@ class LayersPanel(QWidget):
         op_row = QHBoxLayout()
         op_row.setSpacing(6)
         lbl = QLabel("不透明度")
-        bind_style(lbl, lambda: (f"color: {C.TEXT_DIM}; font-size: 11px;"))
+        bind_style(lbl, lambda: f"color: {C.TEXT_DIM}; font-size: 11px; background: transparent;")
         op_row.addWidget(lbl)
         self.opacity = NoWheelSlider(Qt.Horizontal)
         self.opacity.setRange(0, 100)
@@ -3184,9 +3206,20 @@ class LayersPanel(QWidget):
         self.opacity_val = QLabel("100%")
         self.opacity_val.setFixedWidth(36)
         self.opacity_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        bind_style(self.opacity_val, lambda: (f"color: {C.TEXT}; font-size: 11px;"))
+        bind_style(self.opacity_val, lambda: f"color: {C.TEXT}; font-size: 11px; background: transparent;")
         op_row.addWidget(self.opacity_val)
         top.body_layout.addLayout(op_row)
+        self.blend = QComboBox()
+        self.blend.addItems(list(BLEND_MODES))
+        self.blend.setAccessibleName("图层混合模式")
+        self.blend.setToolTip("当前图层的混合模式")
+        self.blend.activated.connect(self._change_blend)
+        blend_row = QHBoxLayout()
+        blend_label = QLabel("混合模式")
+        bind_style(blend_label, lambda: f"color: {C.TEXT_DIM}; font-size: 11px; background: transparent;")
+        blend_row.addWidget(blend_label)
+        blend_row.addWidget(self.blend, 1)
+        top.body_layout.addLayout(blend_row)
         outer.addWidget(top)
 
         # 图层列表
@@ -3195,7 +3228,8 @@ class LayersPanel(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         bind_style(self.scroll, lambda: (f"background: {C.CARD}; border: none;"))
         self.list_host = QWidget()
-        bind_style(self.list_host, lambda: (f"background: {C.CARD};"))
+        self.list_host.setObjectName("layerList")
+        bind_style(self.list_host, lambda: f"QWidget#layerList {{ background: {C.CARD}; }}")
         self.list_lay = QVBoxLayout(self.list_host)
         self.list_lay.setContentsMargins(0, 0, 0, 0)
         self.list_lay.setSpacing(0)
@@ -3881,6 +3915,10 @@ class LayersPanel(QWidget):
     def _sync_header(self):
         if self.doc is None:
             return
+        active_layer = self.doc.layer
+        self.blend.setEnabled(active_layer is not None and self.doc.active in self.selected
+                              and not self.doc.is_locked(active_layer) and self.active_text is None)
+        self.blend.setCurrentText(active_layer.blend if active_layer else "正常")
         if self.active_text is not None and 0 <= self.active_text < len(self.doc.texts):
             it = self.doc.texts[self.active_text]
             self.opacity.setEnabled(False)
@@ -3920,6 +3958,15 @@ class LayersPanel(QWidget):
                 return
         super().keyPressEvent(e)
 
+    def _change_blend(self, index):
+        layer = self.doc.layer if self.doc is not None else None
+        if layer is None or self.doc.is_locked(layer):
+            return
+        if self.controller is not None and not self.controller._finish_selection_preview():
+            self._sync_header()
+            return
+        self.change_property(layer, "blend", self.blend.itemText(index), "图层混合模式")
+
     def change_property(self, target, name, value, label):
         if self.doc is None or getattr(target, name) == value:
             return
@@ -3928,7 +3975,7 @@ class LayersPanel(QWidget):
         setattr(target, name, value)
         edit.capture(self.doc)
         self.doc.push(edit)
-        if name == "visible":
+        if name in ("visible", "blend"):
             self.doc.recompose()
         self.refresh()
         self.changed.emit()
@@ -4065,6 +4112,8 @@ class LayersPanel(QWidget):
         a_out.triggered.connect(lambda: self.move_layer_out_of_group(index))
         a_dup = m.addAction(self._command_hint("复制图层", "复制图层"))
         a_dup.triggered.connect(lambda: self.added.emit(2))
+        a_export = m.addAction("导出此图层为 PNG…")
+        a_export.triggered.connect(lambda: self.exportRequested.emit(layer))
         a_del = m.addAction("删除图层\tBackspace")
         a_del.setEnabled(not getattr(layer, "is_bg", False) and len(self.doc.layers) > 1)
         a_del.triggered.connect(lambda: self.added.emit(3))

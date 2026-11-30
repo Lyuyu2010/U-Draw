@@ -17,7 +17,7 @@ https://github.com/Lyuyu2010/U-Draw
 - NumPy 本体采用 BSD-3-Clause。分发的 NumPy 及其内含组件的许可声明见 licenses/NumPy。
   https://numpy.org/about/
 
-- PSD 导入使用 psd-tools（MIT）、Pillow（MIT-CMU）和 attrs（MIT）。许可证原文及随包声明见 licenses 下的相应目录。
+- PSD 导入使用 psd-tools（MIT）、Pillow（MIT-CMU）和 attrs（MIT）。高斯模糊也使用 Pillow。许可证原文及随包声明见 licenses 下的相应目录。
 
 ## 内置字体
 

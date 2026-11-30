@@ -12,17 +12,25 @@ KINDS = ("chisel", "rake", "graphite", "pastel", "wax", "dry_ink",
          "sponge", "salt", "bloom", "impasto", "knife", "fur", "grass_blade",
          "fern", "petal", "blossom", "rose", "snowflake", "rain", "feather",
          "heart", "hexagon", "chain", "lace", "stitch", "hatch", "crosshatch",
-         "stipple", "brick", "scales", "neon", "rainbow", "twin")
+         "stipple", "brick", "scales", "neon", "rainbow", "twin", "roller",
+         "matte_gouache", "ink_wedge", "dry_flats", "grain_shade", "paper_cut",
+         "charcoal_block", "wash_flat", "stone_grain", "duo_marker", "sumi_fork", "detail_flat")
 KIND_NAMES = dict(zip(KINDS, (
     "凿头", "排齿", "石墨", "色粉", "蜡质", "枯墨", "海绵", "盐粒", "水渍晕花",
     "堆色", "刮刀", "弧形毛发", "尖草束", "蕨叶", "花瓣", "五瓣花", "卷层玫瑰",
     "六枝雪晶", "雨丝", "羽毛", "心形", "六边形", "链环", "蕾丝", "缝线",
-    "排线", "交叉排线", "点描", "砖纹", "鳞片", "霓虹", "彩虹", "双线笔尖")))
+    "排线", "交叉排线", "点描", "砖纹", "鳞片", "霓虹", "彩虹", "双线笔尖", "颗粒滚筒",
+    "哑光水粉", "楔形墨尖", "分叉干刷", "松散颗粒", "剪纸刷头",
+    "压缩炭块", "水洗排笔", "岩面颗粒", "双密度马克笔", "分毫墨尖", "窄平画刀")))
+DIRECTIONAL = frozenset(("chisel", "rake", "dry_ink", "impasto", "knife", "twin",
+                         "roller", "matte_gouache", "ink_wedge", "dry_flats", "paper_cut",
+                         "charcoal_block", "wash_flat", "duo_marker", "sumi_fork", "detail_flat"))
 RANDOM_TEXTURES = ("graphite", "pastel", "wax", "dry_ink", "sponge", "salt",
-                   "bloom", "impasto", "knife", "fur", "grass_blade", "rain")
+                   "bloom", "impasto", "knife", "fur", "grass_blade", "rain", "roller",
+                   "matte_gouache", "dry_flats", "grain_shade", "charcoal_block", "stone_grain")
 PATTERN_KINDS = ("hatch", "crosshatch", "stipple", "brick", "scales")
 MEDIA_MASKS = ("graphite", "pastel", "wax", "dry_ink", "sponge", "salt", "bloom",
-               "impasto", "knife")
+               "impasto", "knife", "roller", "dry_flats", "grain_shade", "charcoal_block", "stone_grain")
 MASK_KINDS = PATTERN_KINDS + MEDIA_MASKS
 FORMAT = QImage.Format_ARGB32_Premultiplied
 
@@ -170,6 +178,69 @@ def make_stamp(kind, d, hard, color, variant):
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(_col(color, 0.8, 85), w * 2))
         p.drawPath(path)
+    elif kind == "roller":
+        # A broad uneven contact patch, with longer marks in the rolling direction.
+        left = [(x - rng.uniform(.02, .15), -.61 + rng.uniform(-.09, .08))
+                for x in (-.66, -.39, -.10, .18, .46, .71)]
+        right = [(x + rng.uniform(.02, .14), .61 + rng.uniform(-.08, .09))
+                 for x in (.67, .38, .09, -.19, -.47, -.72)]
+        _polygon(p, left + right, _col(color, .66 + .32 * hard))
+        for _ in range(30):
+            x, y = rng.uniform(-.73, .72), rng.uniform(-.66, .66)
+            radius = rng.uniform(.022, .08)
+            p.setPen(Qt.NoPen)
+            p.setBrush(_col(color, rng.uniform(.18, .6)))
+            p.drawEllipse(QPointF(x, y), radius * 1.7, radius)
+    elif kind == "matte_gouache":
+        points = [(-.8, -.45), (-.48, -.72), (.22, -.68), (.79, -.36),
+                  (.86, .24), (.44, .65), (-.21, .71), (-.76, .43)]
+        _polygon(p, [(x + rng.uniform(-.06, .06), y + rng.uniform(-.06, .06))
+                     for x, y in points], color)
+    elif kind == "ink_wedge":
+        _polygon(p, [(-.92, .04), (-.54, -.18), (.23, -.42), (.84, -.29),
+                     (.76, .37), (.23, .42), (-.49, .19)], color)
+    elif kind == "dry_flats":
+        for i in range(14):
+            y = -.64 + i * .098
+            _line(p, _col(color, rng.uniform(.35, .98)), rng.uniform(.04, .14),
+                  rng.uniform(-.88, -.48), y, rng.uniform(.48, .88), y + rng.uniform(-.05, .05))
+    elif kind == "grain_shade":
+        for _ in range(24):
+            a = rng.uniform(0, math.tau)
+            r = rng.random() ** .72 * .63
+            _soft_disc(p, math.cos(a)*r, math.sin(a)*r, rng.uniform(.1, .32),
+                       _col(color, rng.uniform(.2, .54)), hard)
+    elif kind == "paper_cut":
+        _polygon(p, [(-.88, -.36), (-.42, -.61), (-.05, -.47), (.51, -.68),
+                     (.82, -.36), (.78, .39), (.38, .62), (.23, .48), (-.5, .63),
+                     (-.76, .42)], color)
+    elif kind == "charcoal_block":
+        _polygon(p, [(-.87, -.4), (-.63, -.65), (.78, -.54), (.84, .24), (.58, .66), (-.8, .46)], color)
+        for i in range(8):
+            y = -.52 + i*.15
+            _line(p, _col(color, .5), .052, -.78, y, .78, y + rng.uniform(-.13, .13))
+    elif kind == "wash_flat":
+        for i in range(10):
+            y = -.57 + i*.127
+            _line(p, _col(color, .38 + .45 * (1 - abs(y))), .15,
+                  -.67 + .2*y, y, .67 - .13*y, y + .03)
+    elif kind == "stone_grain":
+        for _ in range(37):
+            x, y = rng.uniform(-.78, .78), rng.uniform(-.67, .67)
+            if x*x+y*y < .82:
+                r = rng.uniform(.02, .12)
+                _polygon(p, [(x-r, y), (x, y-r), (x+r, y-r*.3), (x+r*.6, y+r)],
+                         _col(color, rng.uniform(.4, .96)))
+    elif kind == "duo_marker":
+        _polygon(p, [(-.85, -.38), (.69, -.49), (.86, .18), (-.66, .32)], color)
+        _polygon(p, [(-.65, .32), (.86, .18), (.71, .55), (-.61, .59)], _col(color, .37))
+    elif kind == "sumi_fork":
+        _polygon(p, [(-.92, -.03), (-.38, -.2), (.15, -.46), (.8, -.45), (.54, -.12),
+                     (.96, -.10), (.55, .11), (.81, .42), (.19, .33), (-.32, .19)], color)
+    elif kind == "detail_flat":
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawRoundedRect(QRectF(-.83, -.24, 1.66, .48), .16, .16)
     elif kind == "impasto":
         _polygon(p, [(-0.82, -0.6), (-0.25, -0.8), (0.83, -0.48),
                      (0.72, 0.66), (-0.54, 0.78), (-0.88, 0.10)], color)
@@ -428,10 +499,22 @@ def _pattern_alpha_raw(kind, x, y, scale):
         elif kind == "bloom":
             a = (0.15 + 0.55 * coarse + 0.30 * np.exp(-((mid - 0.42) / 0.085) ** 2)) * _sstep(mid, 0.12, 0.30)
         elif kind == "impasto":
-            ridge = np.sin(u * math.tau * 3 + coarse * 2)
-            a = 0.64 + 0.36 * np.clip(ridge, 0, 1)
+            pigment = _texture(x * 1.25, y * .65, s * .36, 47)
+            a = .67 + .23 * _sstep(pigment, .25, .75) + .10 * fine
         elif kind == "knife":
             a = (0.68 + 0.32 * np.cos((v + u * 0.3) * math.tau * 5)) * _sstep(fine, 0.03, 0.18)
+        elif kind == "roller":
+            broken = _texture(x * .46, y, s * .18, 83)
+            a = (.28 + .41 * coarse + .31 * fine) * (.26 + .74 * _sstep(broken, .16, .55))
+        elif kind == "dry_flats":
+            fibers = _texture(x*.21, y*1.65, s*.28, 89)
+            a = (.1 + .9 * _sstep(fibers, .32, .61)) * (.58 + .42 * mid)
+        elif kind == "grain_shade":
+            a = (.17 + .83 * _sstep(fine, .25, .85)) * (.32 + .68 * coarse)
+        elif kind == "charcoal_block":
+            a = (.42 + .58 * _sstep(fine, .32, .71)) * (.36 + .64 * _sstep(mid, .08, .57))
+        elif kind == "stone_grain":
+            a = _sstep(mid, .31, .53) * (.25 + .75 * _sstep(coarse, .18, .72)) * (.3 + .7 * fine)
         else:
             raise ValueError("未知纹理笔型: " + kind)
     return (np.clip(a, 0, 1) * 255).astype(np.uint8)

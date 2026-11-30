@@ -4,17 +4,19 @@ import json
 import os
 
 from PySide6.QtCore import QSettings, Qt
+from canvas_refresh import REFRESH_MODES
+from color_picker import PICKER_STYLES
 from PySide6.QtGui import QKeySequence
 
 APP_NAME = "U Draw"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.2.0"
 DEFAULT_UNDO_LIMIT = 60
 MAX_UNDO_LIMIT = 500
 DEFAULT_AUTOSAVE_MINUTES = 5
 MAX_AUTOSAVE_MINUTES = 120
 TOOLS = (
     ("move", "移动图层"), ("brush", "画笔"), ("eraser", "橡皮"),
-    ("smudge", "涂抹"), ("bucket", "填充"), ("eyedropper", "吸管"),
+    ("smudge", "修整（涂抹／锐化／液化）"), ("bucket", "填充"), ("eyedropper", "吸管"),
     ("select", "选区"), ("shape", "形状"), ("text", "文字"), ("hand", "抓手"),
 )
 TOOL_ORDER = tuple(key for key, _ in TOOLS)
@@ -38,6 +40,7 @@ COMMANDS = {
     "重置画布旋转": ("Alt+0",), "洋葱皮": ("Ctrl+Shift+K",),
     "参考图窗口": ("Ctrl+Shift+R",),
     "移动图层": ("V",), "画笔": ("B",), "橡皮": ("E",), "涂抹": ("S",),
+    "锐化": ("Shift+S",), "液化": ("Shift+L",),
     "填充": ("G",), "吸管": ("I",), "矩形选框": ("M",),
     "椭圆选框": ("Shift+M",), "套索": ("L",), "矩形工具": ("U",),
     "切换形状": ("Shift+U",), "文字": ("T",), "抓手": ("H",),
@@ -138,6 +141,9 @@ class Preferences:
     def __init__(self, store=None):
         self.store = settings() if store is None else store
         self.gpu_canvas = self.store.value("ui/gpu_canvas", True, type=bool)
+        self.canvas_refresh = self.store.value("ui/canvas_refresh", "auto", type=str)
+        if self.canvas_refresh not in REFRESH_MODES:
+            self.canvas_refresh = "auto"
         self.autosave_enabled = self.store.value("files/project_autosave", False, type=bool)
         self.autosave_minutes = _read_number(self.store, "files/autosave_minutes",
                                              DEFAULT_AUTOSAVE_MINUTES, MAX_AUTOSAVE_MINUTES)
@@ -146,6 +152,9 @@ class Preferences:
             "files/project_history_enabled", bool(legacy_backups), type=bool)
         self.undo_limit = _read_number(self.store, "edit/undo_limit", DEFAULT_UNDO_LIMIT, MAX_UNDO_LIMIT)
         self.appearance = self.store.value("ui/theme", "dark", type=str)
+        self.color_picker = self.store.value("ui/color_picker", "square", type=str)
+        if self.color_picker not in PICKER_STYLES:
+            self.color_picker = "square"
         if self.appearance not in ("dark", "light"):
             self.appearance = "dark"
         self.order = tool_order(_read_json(self.store, "ui/tool_order", []))
@@ -153,7 +162,9 @@ class Preferences:
 
     def save(self):
         self.store.setValue("ui/theme", self.appearance)
+        self.store.setValue("ui/color_picker", self.color_picker)
         self.store.setValue("ui/gpu_canvas", self.gpu_canvas)
+        self.store.setValue("ui/canvas_refresh", self.canvas_refresh)
         self.store.setValue("files/project_autosave", self.autosave_enabled)
         self.store.setValue("files/project_history_enabled", self.project_history_enabled)
         self.store.setValue("files/autosave_minutes", self.autosave_minutes)
