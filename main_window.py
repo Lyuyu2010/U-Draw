@@ -430,18 +430,66 @@ class ToolRail(QWidget):
 
 
 class _RotationSlider(NoWheelSlider):
+    """画布角度滑杆：0° / ±90° / ±180° 附近会「粘」一下，方便对准正方向。"""
+
+    SNAP_TARGETS = (0, 90, -90, 180, -180)
+    SNAP_PX = 3.0
+
     def _value_at(self, x):
-        if abs(x - self._x_of(0)) <= 3:
-            return 0
+        hit = None
+        for target in self.SNAP_TARGETS:
+            if not (self._min <= target <= self._max):
+                continue
+            d = abs(x - self._x_of(target))
+            if d <= self.SNAP_PX and (hit is None or d < hit[0]):
+                hit = (d, target)
+        if hit is not None:
+            return hit[1]
         return super()._value_at(x)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._drag = False
+            # 双击回正也走「按下 → 松开」，这样它同样能被撤回
+            self.pressed.emit()
             self.setValue(0)
+            self.released.emit()
             event.accept()
         else:
             super().mouseDoubleClickEvent(event)
+
+
+class _ViewEdit:
+    """画布视角（旋转）的撤销记录。
+
+    只还原「看的角度」，不动文档像素；silent 让它不算「文档被修改」，
+    否则转一下画布就会顶出「未保存」的星号。
+    """
+
+    kind = "view"
+    silent = True
+    from_stroke = False
+
+    def __init__(self, canvas, before, after, label="旋转画布"):
+        self.canvas = canvas
+        self.before = before
+        self.after = after
+        self._label = label
+
+    def _apply(self, state):
+        self.canvas.restore_view(state)
+        # restore_view 不发这个信号，滑杆 / 状态栏的角度得手动同步
+        self.canvas.viewRotated.emit(self.canvas.view_angle)
+        self.canvas.update()
+
+    def undo(self, doc):
+        self._apply(self.before)
+
+    def redo(self, doc):
+        self._apply(self.after)
+
+    def label(self):
+        return self._label
 
 
 class _OptionSlider(NoWheelSlider):
@@ -659,6 +707,12 @@ class MainWindow(QWidget):
         self.preferences = Preferences(self._qsettings())
         self.keys = self.preferences.keys
         self._shortcut_actions = {}
+        # 画布旋转的撤销：一次拖动 / 一次快捷键 = 一步
+        self._rot_before = None
+        self._rot_timer = QTimer(self)
+        self._rot_timer.setSingleShot(True)
+        self._rot_timer.setInterval(450)      # Alt+滚轮连转，停下来再合并成一步
+        self._rot_timer.timeout.connect(self._commit_view_rotation)
         self._held_shortcuts = {}
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(1000, 760)
@@ -773,6 +827,8 @@ class MainWindow(QWidget):
         row_lay.setSpacing(0)
         row_lay.addWidget(self.options_inner, 1)
         self.canvas = Canvas(self.doc, use_gpu=bool(QApplication.instance().property("udraw_gpu_canvas")))
+        # Alt+滚轮旋转也要能撤销：画布先发「要转了」，窗口记下起点
+        self.canvas.rotationRequested.connect(self._on_rotation_requested)
         row_lay.addWidget(self._build_rotation_controls(), 0)
         row_lay.addWidget(self._build_sel_tools(), 0)
         bar_lay.addWidget(row)
@@ -941,6 +997,9 @@ class MainWindow(QWidget):
         self.rotation_slider.setFixedWidth(105)
         self.rotation_slider.setAccessibleName("画布角度")
         self.rotation_slider.valueChanged.connect(self.canvas.set_view_angle)
+        # 一次拖动 = 一步撤销：按下记下角度，松手才记进撤销栈
+        self.rotation_slider.pressed.connect(self._begin_view_rotation)
+        self.rotation_slider.released.connect(self._commit_view_rotation)
         lay.addWidget(self.rotation_slider)
         return controls
 
@@ -2481,7 +2540,7 @@ class MainWindow(QWidget):
         self.rotation_slider.setValue(round(angle))
         self.rotation_slider.blockSignals(was_blocked)
         self.rotation_slider.setToolTip(
-            f"当前角度 {angle:.1f}°\n在中间吸附到 0°，双击滑杆回正\nAlt+滚轮旋转，"
+            f"当前角度 {angle:.1f}°\n在 0° / ±90° 附近会吸附，双击滑杆回正\nAlt+滚轮旋转，"
             + self.keys.hint("回正", "重置画布旋转"))
         label = f"{z * 100:.0f}%" if z >= 0.1 else f"{z * 100:.1f}%"
         if abs(angle) >= 0.05:
@@ -3532,6 +3591,9 @@ class MainWindow(QWidget):
             self.layers_panel.refresh()
             self.canvas.sync_selection_ants()
             self._refresh_title()
+            # 撤销的可能是一条「旋转」：切标签时别又从 _views 里拿回旧角度
+            self._save_view()
+            self._sync_view_label(self.canvas.zoom)
 
     # ------------------------------------------------------------ 导入图片
     def import_image_as_layer(self):
@@ -4112,11 +4174,43 @@ class MainWindow(QWidget):
             if isinstance(window, MainWindow):
                 window.canvas.rotation_step = step
 
+    # -- 画布视角的撤销 ------------------------------------------------
+    def _begin_view_rotation(self):
+        """开始一次旋转手势：把当前视角记下来（已经有记录就不覆盖）。"""
+        if self._rot_before is None:
+            self._rot_before = self.canvas.view_state()
+
+    def _commit_view_rotation(self, label="旋转画布"):
+        """结束旋转：角度真的变了才记一条撤销。"""
+        self._rot_timer.stop()
+        before = self._rot_before
+        self._rot_before = None
+        if before is None or self.doc is None:
+            return
+        after = self.canvas.view_state()
+        if abs(after[1] - before[1]) < 1e-6:      # 角度没变，不用记
+            return
+        self.doc.push(_ViewEdit(self.canvas, before, after, label))
+        self._sync_history()
+        self._save_view()
+        self.hint.setText(f"{label}：{after[1]:.1f}°（Ctrl+Z 可以撤回）")
+
+    def _on_rotation_requested(self, _delta=0.0):
+        """Alt+滚轮：先记下起点，等停下来再合并成一步撤销。"""
+        self._begin_view_rotation()
+        self._rot_timer.start()
+
     def rotate_canvas(self, direction):
+        self._begin_view_rotation()
         self.canvas.rotate_view(direction)
+        self._commit_view_rotation()
 
     def reset_canvas_rotation(self):
+        if abs(self.canvas.view_angle) < 1e-6:
+            return
+        self._begin_view_rotation()
         self.canvas.set_view_angle(0.0)
+        self._commit_view_rotation("画布回正")
 
     def set_wheel_pan(self, enabled):
         self.canvas.wheel_pan = bool(enabled)

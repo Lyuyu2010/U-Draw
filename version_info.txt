@@ -1,7 +1,7 @@
 ﻿VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 2, 1, 2),
-    prodvers=(3, 2, 1, 2),
+    filevers=(3, 3, 2, 0),
+    prodvers=(3, 3, 2, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -15,11 +15,11 @@
         '080404B0',
         [StringStruct('CompanyName', 'U Draw'),
          StringStruct('FileDescription', 'U Draw 绘画软件'),
-         StringStruct('FileVersion', '3.2.1-beta2'),
+         StringStruct('FileVersion', '3.3.2'),
          StringStruct('InternalName', 'U Draw'),
          StringStruct('OriginalFilename', 'U Draw.exe'),
          StringStruct('ProductName', 'U Draw'),
-         StringStruct('ProductVersion', '3.2.1-beta2')])
+         StringStruct('ProductVersion', '3.3.2')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

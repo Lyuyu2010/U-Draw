@@ -22,3 +22,7 @@ https://github.com/Lyuyu2010/U-Draw
 ## 内置字体
 
 BIZ UDMincho、BIZ UDPGothic、BIZ UDPGothic Bold 和 Shippori Mincho 使用 SIL Open Font License 1.1。完整授权文本和版权声明随字体存放在 assets/fonts 的 OFL 文档中。
+
+## 安装程序
+
+安装包由 Inno Setup 6 编译，界面中文来自社区翻译文件 installer_lang/ChineseSimplified.isl（维护者 Zhenghan Yang，随 Inno Setup 翻译计划发布）。

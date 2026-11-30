@@ -155,7 +155,14 @@ assert canvas.view_angle == 0
 for _ in range(6):
     QTest.keyClick(canvas, Qt.Key_Right, Qt.AltModifier)
 assert canvas.view_angle == 90 and "90°" in win.zoom_label.text()
-assert len(doc.undo_stack) == history and doc.modified == modified and doc.flatten() == before_doc
+# 旋转现在会进撤销栈（但只记「视角」，文档内容和「已修改」都不该变）
+view_edits = [e for e in doc.undo_stack[history:] if getattr(e, "kind", "") == "view"]
+assert len(view_edits) == 9, len(view_edits)
+assert doc.modified == modified and doc.flatten() == before_doc
+for _ in range(9):
+    win.undo()
+# 这 9 步之前的角度是 25°（上面那个手势转出来的），撤完应该回到它
+assert canvas.view_angle == 25, canvas.view_angle
 screen = canvas.doc_to_screen(QPointF(40, 32))
 grab = canvas.grab()
 sample = (screen * grab.devicePixelRatio()).toPoint()

@@ -8,6 +8,14 @@ U Draw 是一款面向插画、线稿和像素画的开源 Windows 绘画软件�
 
 **[下载 Windows 64 位安装包](https://github.com/Lyuyu2010/U-Draw/releases/latest)** · **[反馈问题](https://github.com/Lyuyu2010/U-Draw/issues)**
 
+## 3.3.2 版更新
+
+- **画布旋转**：滑杆在 `0°`、`±90°`、`±180°` 附近会吸附，方便对准正方向；旋转现在能撤销（`Ctrl+Z`），一次拖动或一次快捷键算一步，双击滑杆回正也能撤。画着画着按快捷键旋转，笔迹会立刻跟着刷新，不用等下一笔。
+- **复制粘贴图层**：`Ctrl+C` 复制整层，连图层名、不透明度、混合模式、显示与锁定状态一起记下；`Ctrl+V` 贴成「图层 1（副本 1）」，可连续粘贴。空图层也能复制，多选可一次贴出多个，跨尺寸画布会按内容自动居中。
+- **图层面板**：混合模式收进标题条中间，不再独占一行，图层列表能多露出一行左右；洋葱皮和层数仍在右侧原位。
+- 笔型、混合模式等下拉框不再跟着鼠标滚轮换选项，悬停滚动改为滚动所在面板。
+- 安装包改用 Inno Setup 封装：体积从 128MB 降到 60MB，安装 / 卸载走 Windows 标准流程。
+
 ## 3.2.1 版更新
 
 这一版重点改进了涂抹工具。沿着两种颜色的交界拖动，可以把硬边揉成柔和的过渡，同时轻微带动笔下的颜色。开启「指绘（带前景色）」后，笔尖会把少量前景色混入拾取的颜色。在空白处起笔并拖动时，画布会保持透明。
@@ -69,13 +77,15 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-如需构建 Windows 安装包，安装 PyInstaller 后依次运行下面两条命令。程序和安装包位于 `dist` 目录。
+如需构建 Windows 安装包，先装好 PyInstaller 和 [Inno Setup 6](https://jrsoftware.org/isdl.php)，再依次运行下面两条命令。程序和安装包位于 `dist` 目录。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install pyinstaller
 .\.venv\Scripts\python.exe build_exe.py dist
 .\.venv\Scripts\python.exe build_installer.py --app-dir "dist/U Draw" --output-dir dist
 ```
+
+安装包由 `installer.iss` 交给 Inno Setup 编译（按用户安装到 `%LOCALAPPDATA%\Programs\U Draw`，不需要管理员权限）。
 
 ## 开源许可
 

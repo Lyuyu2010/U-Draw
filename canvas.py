@@ -61,6 +61,7 @@ CHECKER = None
 class Canvas(QWidget):
     zoomChanged = Signal(float)
     viewRotated = Signal(float)
+    rotationRequested = Signal(float)   # Alt+滚轮要转了：先通知窗口记一步撤销
     pressureChanged = Signal(float)
     cursorMoved = Signal(QPointF)
     docChanged = Signal()
@@ -748,10 +749,32 @@ class Canvas(QWidget):
         limit = SMOOTH_ZOOM_LIMIT * (2 if self._high_resolution() else 1)
         return not self.doc.pixel_art and (self.smooth_zoom or self.zoom < limit)
 
+    def _settle_stroke(self):
+        """视角要变了，先把攒着还没画的那一小段笔迹落下去。
+
+        笔迹段是把「屏幕点」按当前视角换算成文档点之后画上去的。如果旋转 /
+        缩放发生时还有一段攒在 _stroke_pending 里，等视角换完再换算，这一段
+        就会画到别的位置（用户反馈：一边画一边按快捷键旋转，笔迹要再动一下
+        才出现，而且位置对不上）。
+        """
+        if self._stroke is not None or self._smudge is not None or self._retouch is not None:
+            self._flush_stroke_move()
+
+    def _repaint_now(self):
+        """视角变了就别等下一帧：把这一帧立刻画出来。"""
+        if not hasattr(self, "_frame_timer"):
+            self.update()
+            return
+        self._frame_timer.stop()
+        self._frame_due = 0.0
+        self._frame_damage |= QRegion(self.rect())
+        self._flush_frame()
+
     def set_zoom(self, zoom: float, anchor: QPointF = None):
         zoom = self._bounded_zoom(zoom)
         if abs(zoom - self.zoom) < 1e-9:
             return
+        self._settle_stroke()
         self._auto_fit = False
         anchor = self.view_center() if anchor is None else anchor
         before = self.screen_to_doc(anchor)
@@ -759,11 +782,12 @@ class Canvas(QWidget):
         self._align_view_point(before, anchor)
         self.zoomChanged.emit(self.zoom)
         self._text_follow()
-        self.update()
+        self._repaint_now()
 
     def set_view_angle(self, angle: float, anchor: QPointF = None):
         if abs((angle - self._angle + 180.0) % 360.0 - 180.0) < 1e-9:
             return
+        self._settle_stroke()
         anchor = self.view_center() if anchor is None else anchor
         before = self.screen_to_doc(anchor)
         self._set_view_angle(angle)
@@ -773,7 +797,7 @@ class Canvas(QWidget):
         self._text_follow()
         if self._tf is not None:
             self._tf_apply_cursor(self._mouse)
-        self.update()
+        self._repaint_now()
 
     def rotate_view(self, steps):
         self.set_view_angle(self.view_angle + self.rotation_step * steps)
@@ -781,11 +805,12 @@ class Canvas(QWidget):
     def pan_view(self, delta: QPointF):
         if delta.isNull():
             return
+        self._settle_stroke()
         self._auto_fit = False
         self.ox += delta.x()
         self.oy += delta.y()
         self._text_follow()
-        self.update()
+        self._repaint_now()
 
     def zoom_step(self, up: bool, anchor: QPointF = None):
         # 没指定锚点就跟着鼠标走：缩放前后光标底下的那个像素不动，
@@ -2709,6 +2734,8 @@ class Canvas(QWidget):
                             (Qt.ControlModifier, Qt.AltModifier, Qt.ShiftModifier))
 
         if alt and not (ctrl or shift):
+            # 先让窗口把「转之前的角度」记下来（它据此进撤销栈），再真的转
+            self.rotationRequested.emit(step / 60.0)
             self.rotate_view(step / 60.0)
         elif step and ctrl and alt:
             brush = self.active_brush()

@@ -3205,15 +3205,16 @@ class LayersPanel(QWidget):
             f"QToolButton:checked {{ background: {C.ACCENT}; }}"))
         self.onion_btn.toggled.connect(self.onionToggled.emit)
         top.head_extra.addWidget(self.onion_btn)
-        # 混合模式放标题条上：它原来独占面板的一行，图层列表因此只剩一行半。
-        # 标题条挤不下「→ 当前图层」那行字了，这条信息改挂在下拉的提示里。
+        # 混合模式放标题条「中间」：两边各一个弹簧把它顶到正中，
+        # 洋葱皮 / 层数还在右边原来的位置。前面挂「混合模式」四个字，
+        # 免得只看到一个「正常」不知道是干什么的。
         self.blend = NoWheelCombo(self)
         self.blend.addItems(list(BLEND_MODES))
         self.blend.setAccessibleName("图层混合模式")
         self.blend.setToolTip("当前图层的混合模式")
         self.blend.setFixedHeight(21)
-        self.blend.setMinimumWidth(74)
-        self.blend.setMaximumWidth(104)
+        self.blend.setMinimumWidth(70)
+        self.blend.setMaximumWidth(96)
         self.blend.setFocusPolicy(Qt.ClickFocus)
         bind_style(self.blend, lambda: (f"QComboBox {{ background: {C.FIELD}; color: {C.TEXT};"
             f" border: 1px solid {C.FIELD_BORDER}; border-radius: 3px; padding: 0 2px 0 5px;"
@@ -3223,7 +3224,14 @@ class LayersPanel(QWidget):
             f"QComboBox QAbstractItemView {{ background: {C.CARD}; color: {C.TEXT};"
             f" selection-background-color: {C.ACCENT}; outline: none; }}"))
         self.blend.activated.connect(self._change_blend)
-        top.head_extra.addWidget(self.blend)
+        self.blend_label = QLabel("混合模式")
+        bind_style(self.blend_label, lambda: (f"color: {C.TEXT_DIM}; font-size: 10px;"
+                                             " background: transparent;"))
+        self.blend_label.setToolTip("当前图层的混合模式")
+        blend_at = top.head_layout.indexOf(top.head_extra)
+        top.head_layout.insertWidget(blend_at, self.blend_label)
+        top.head_layout.insertWidget(blend_at + 1, self.blend)
+        top.head_layout.insertStretch(blend_at + 2, 1)
         self.active_label = QLabel("", self)
         bind_style(self.active_label, lambda: (f"color: {C.TEXT}; font-size: 12px;"))
         # 不进布局：标题条宽度先给混合模式下拉，这行字只用来拼提示
