@@ -5,7 +5,7 @@
 内容位置天然保留）、可见性、不透明度、图层名（含中文）、透明通道，外加一张合成图。
 
 保留支持的混合模式。图层组在导出时按 z 序摊平成普通图层，文字栅格化。
-图层样式和蒙版不单独写入 PSD。
+像素图层蒙版作为独立通道写入 PSD。
 
 文件结构按 Adobe 的 PSD 规范（8BPS / version 1 / RGB / 8bit / 4 通道），
 通道数据用 PackBits（RLE）压，PS / GIMP / Krita / Affinity 都能直接打开。
@@ -16,6 +16,7 @@ import struct
 
 from PySide6.QtGui import QImage, QPainter
 from layer_blend import psd_blend_key
+from layer_mask import mask_coverage
 
 SIG = b"8BPS"
 BLEND_NORMAL = b"norm"
@@ -117,7 +118,7 @@ def build_psd(doc) -> bytes:
     sources = []
     for layer in doc.layers:
         vis, op = doc.layer_state(layer)
-        sources.append((layer.name, layer.image, vis, op, psd_blend_key(layer.blend)))
+        sources.append((layer.name, layer.image, vis, op, psd_blend_key(layer.blend), layer.mask))
     for it in doc.texts:
         img = QImage(w, h, QImage.Format_ARGB32)
         img.fill(0)
@@ -129,30 +130,33 @@ def build_psd(doc) -> bytes:
         it.draw(p)
         p.end()
         it.visible = was
-        sources.append((it.name, img, was, 1.0, BLEND_NORMAL))
+        sources.append((it.name, img, was, 1.0, BLEND_NORMAL, None))
 
     chunks = []
-    for name, img, vis, op, blend in sources:
+    for name, img, vis, op, blend, mask in sources:
         if img.width() != w or img.height() != h:
             img = img.scaled(w, h)
         chans = _channel_bytes(img.convertToFormat(QImage.Format_ARGB32))
         enc = {}
         for cid, rows in chans.items():
             lengths, data = _rle_channel(rows)
-            enc[cid] = (lengths, data)
-        chunks.append((name, vis, op, blend, enc))
+            enc[-1 if cid == 3 else cid] = (lengths, data)
+        ids = [-1, 0, 1, 2]
+        if mask is not None:
+            ids.append(-2)
+            enc[-2] = _rle_channel(bytes(row) for row in mask_coverage(mask.image, mask.image.rect()))
+        chunks.append((name, vis, op, blend, enc, ids, mask))
 
     # ---- 图层信息段
     layer_records = bytearray()
     channel_data = bytearray()
-    layer_records += struct.pack(">h", len(chunks))
-    for name, vis, op, blend, enc in chunks:
+    layer_records += struct.pack(">h", -len(chunks))
+    for name, vis, op, blend, enc, ids, mask in chunks:
         # 每层都铺满画布：位置信息天然保留（内容在哪就在哪）
         layer_records += struct.pack(">iiii", 0, 0, h, w)
-        ids = [-1, 0, 1, 2]                     # A, R, G, B
         layer_records += struct.pack(">H", len(ids))
         for cid in ids:
-            lengths, data = enc[cid if cid >= 0 else 3]
+            lengths, data = enc[cid]
             total = 2 + 2 * len(lengths) + len(data)
             layer_records += struct.pack(">hI", cid, total)
         layer_records += b"8BIM" + blend
@@ -164,16 +168,19 @@ def build_psd(doc) -> bytes:
             0,                                   # filler
         ])
         extra = bytearray()
-        extra += struct.pack(">I", 0)            # 图层蒙版数据
+        if mask is None:
+            extra += struct.pack(">I", 0)
+        else:
+            extra += struct.pack(">IiiiiBB2x", 20, 0, 0, h, w, 255, 0 if mask.visible else 2)
         extra += struct.pack(">I", 0)            # 混合区间
         extra += _pascal(name or "图层")
         extra += _luni_block(name or "图层")
         layer_records += struct.pack(">I", len(extra))
         layer_records += extra
 
-    for name, vis, op, blend, enc in chunks:
-        for cid in (-1, 0, 1, 2):
-            lengths, data = enc[cid if cid >= 0 else 3]
+    for _, _, _, _, enc, ids, _ in chunks:
+        for cid in ids:
+            lengths, data = enc[cid]
             channel_data += struct.pack(">H", 1)          # 1 = RLE
             channel_data += b"".join(struct.pack(">H", n) for n in lengths)
             channel_data += data

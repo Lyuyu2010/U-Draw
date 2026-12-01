@@ -6,10 +6,10 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, QTimer, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from core import Document, load_project, save_project
 from main_window import MainWindow, NewDocDialog
@@ -23,14 +23,30 @@ app.processEvents()
 canvas = win.canvas
 
 dialog = NewDocDialog(win)
+dialog.show()
+app.processEvents()
 assert dialog.values()[:2] == (1920, 1080)
 assert (dialog.w.minimum(), dialog.h.minimum()) == (256, 256)
-assert (dialog.w.maximum(), dialog.h.maximum()) == (16384, 16384)
+assert (dialog.w.maximum(), dialog.h.maximum()) == (8192, 8192)
+assert not dialog.w.suffix() and not dialog.h.suffix()
+for combo in (dialog.mode, dialog.bg):
+    QTest.mouseClick(combo, Qt.LeftButton, pos=QPoint(combo.width() - 12, combo.height() // 2))
+    assert combo.view().isVisible()
+    combo.hidePopup()
+field = dialog.w.lineEdit()
+QTest.mouseClick(field, Qt.LeftButton, pos=QPoint(62, field.height() // 2))
+QTest.keyClick(field, Qt.Key_Backspace)
+assert field.text() == "192"
+QTest.keyClicks(field, "5")
+assert dialog.w.value() == 1925
+dialog.tiles[-1].clicked()
+assert dialog.values()[:2] == (7680, 4320)
 dialog.w.setValue(255)
 dialog.h.setValue(16385)
-assert dialog.values()[:2] == (256, 16384)
+assert dialog.values()[:2] == (256, 8192)
 dialog.mode.setCurrentIndex(1)
 assert dialog.values()[:2] == (32, 32)
+assert dialog.tiles[-1].isHidden()
 assert (dialog.w.minimum(), dialog.h.minimum()) == (8, 8)
 assert (dialog.w.maximum(), dialog.h.maximum()) == (4096, 4096)
 dialog.tiles[1].clicked()
@@ -38,8 +54,14 @@ assert dialog.values()[:2] == (8, 8)
 dialog.h.setValue(4097)
 assert dialog.h.value() == 4096
 dialog.mode.setCurrentIndex(0)
-assert dialog.values()[:2] == (256, 16384)
+assert dialog.values()[:2] == (256, 8192)
+assert dialog.tiles[-1].isVisible()
 dialog.close()
+
+win.rail.select("bucket")
+assert win.rail.buttons["bucket"].toolTip().startswith("填充")
+assert any(isinstance(label := win.options_layout.itemAt(i).widget(), QLabel) and label.text() == "填充"
+           for i in range(win.options_layout.count()))
 
 def create_pixel_canvas():
     config = QApplication.activeModalWidget()

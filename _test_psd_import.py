@@ -55,7 +55,8 @@ with TemporaryDirectory() as temporary:
     assert "混合模式" not in notice and doc.layers[2].blend == "正片叠底"
     assert doc.layers[1].opacity == 160 / 255
     assert doc.groups[doc.layers[1].group].name == "线稿"
-    assert doc.layers[1].image.pixelColor(3, 4).alpha() == 0
+    assert doc.layers[1].image.pixelColor(3, 4).alpha() == 255
+    assert doc.layers[1].mask.image.pixelColor(3, 4) == QColor("black")
     assert doc.layers[1].image.pixelColor(12, 5) == QColor("red")
     assert not doc.layers[2].visible and doc.layers[2].off_pos.x() == -2
     assert doc.composite.pixelColor(4, 5) == QColor("white")
@@ -65,6 +66,8 @@ with TemporaryDirectory() as temporary:
     roundtrip, _ = import_psd(exported)
     assert [layer.name for layer in roundtrip.layers] == ["底色", "描边", "草稿"]
     assert roundtrip.layers[2].blend == "正片叠底"
+    assert roundtrip.layers[1].mask.image == doc.layers[1].mask.image
+    assert roundtrip.composite == doc.composite
 
     flat = scratch / "flat.psd"
     PSDImage.new("RGB", (15, 11), color=(255, 0, 0)).save(flat)
@@ -104,6 +107,7 @@ with TemporaryDirectory() as temporary:
     saved = load_project(scratch / "另存.ud")
     assert not any(layer.is_bg for layer in saved.layers)
     assert saved.layers[1].name == "描边"
+    assert saved.layers[1].mask.image == doc.layers[1].mask.image
     window._force_close = True
     window.close()
     welcome.close()

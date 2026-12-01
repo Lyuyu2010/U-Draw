@@ -8,21 +8,21 @@ import time
 from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSizeF,
                             Qt, QTimer, Signal)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QImage, QImageReader, QInputDevice,
-                           QKeyEvent, QPainter, QPainterPath, QPen, QPixmap,
+                           QKeyEvent, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap,
                            QPolygonF, QRegion, QTextCursor, QTransform)
 from PySide6.QtWidgets import QApplication, QWidget
 
 from canvas_refresh import DisplayRefresh, REFRESH_MODES, effective_refresh_rate
 from deform import MESH_SIDE, mesh_outline
-from core import (Brush, Document, GroupEdit, MoveOp, PixelEdit, PixelStroke, SPRAY_KINDS,
+from core import (Brush, Document, GroupEdit, LayerStrokes, MoveOp, PixelEdit, PixelStroke, SPRAY_KINDS,
                   ReducedComposite, SmudgeStroke, Stroke, TextEdit, TextItem, TransformOp,
-                  flood_fill, image_has_content, new_symmetry, pixel_line,
+                  flood_fill, image_has_content, layer_transform_bounds, new_symmetry, pixel_line,
                   pixel_selection_path, pixel_stamp_rect, symmetry_targets)
 from project_format import PROJECT_SUFFIXES
 import text_tool
 import fonts as fontlib
 from theme import C
-from retouch_tools import LiquifyStroke, SharpenStroke
+from retouch_tools import LOCAL_RETOUCH_TOOLS, RETOUCH_TOOLS, LiquifyStroke, SharpenStroke
 
 MIN_ZOOM, MAX_ZOOM = 0.005, 32.0
 HIRES_EDGE, HIRES_MAX_ZOOM, PIXEL_MAX_ZOOM = 3840, 64.0, 128.0
@@ -151,6 +151,9 @@ class Canvas(QWidget):
         self.move_auto_select = False
         self._pick_skipped = None    # 自动选择时略过的锁定图层（只用于提示）
         self.layer_selection = []
+        self.multi_draw = False
+        self.filter_preview = None
+        self.filter_view_changed = None
         self._move_start = None
         self._shape_start = None
         self._shape_end = None
@@ -160,6 +163,7 @@ class Canvas(QWidget):
         self.shape_fill = False
         self.shape_width = 8.0
         self._tf = None
+        self._tf_peers = []
         self._tf_mode = None
         self.tf_corner_mode = False
         self.tf_mesh_mode = False
@@ -177,6 +181,7 @@ class Canvas(QWidget):
         self._pixel_sel_preview = None
         self._sel_mode = "new"
         self._sel_points = []
+        self.selection_brush_size = 40
 
         # ---- 对称 / 涂抹 / 文字 ----
         self.symmetry = new_symmetry(doc.w, doc.h)
@@ -207,7 +212,7 @@ class Canvas(QWidget):
         self._ants_timer.setInterval(110)
         self._ants_timer.timeout.connect(self._tick_ants)
         self._last_speed = 0.0
-        # 笔触取最新的采样点并插值。低刷新档也保持足够的输入采样频率。
+        # 用一次合成呈现同一帧采集的笔迹，保留中间拐点和压力。
         self._stroke_pending = None
         self._stroke_timer = QTimer(self)
         self._stroke_timer.setSingleShot(True)
@@ -616,17 +621,14 @@ class Canvas(QWidget):
             self.commit_transform()      # 切工具时先把变换落地
         if tool != "text":
             self.commit_text()           # 切走文字工具 = 落字
-        self.tool = "brush" if self.doc.pixel_art and tool in ("smudge", "sharpen", "liquify", "text") else tool
+        self.tool = "brush" if self.doc.pixel_art and tool in (*RETOUCH_TOOLS, "text") else tool
         self._sym_hot = False
         self._sym_drag = False
         self._prev_cursor = QRegion()      # 换工具 = 换笔径，旧光标圈整块作废
         self._cursor_shape = None
         self._sync_cursor()
-        if self.doc.has_selection() and tool not in ("marquee", "ellipse", "lasso"):
+        if self.doc.has_selection() or tool in self._sel_tools():
             self._ants_timer.start()
-        else:
-            if tool in ("marquee", "ellipse", "lasso"):
-                self._ants_timer.start()
         self.update()
 
     # ------------------------------------------------------------ 坐标
@@ -641,10 +643,8 @@ class Canvas(QWidget):
             return self.eraser_brush
         if self.tool == "smudge":
             return self.smudge_brush
-        if self.tool == "sharpen":
-            return self.sharpen_brush
-        if self.tool == "liquify":
-            return self.liquify_brush
+        if self.tool in LOCAL_RETOUCH_TOOLS:
+            return getattr(self, self.tool + "_brush")
         return self.brush
 
     @property
@@ -685,18 +685,26 @@ class Canvas(QWidget):
         self.ox += delta.x()
         self.oy += delta.y()
 
+    def fit_zoom(self, doc=None, angle=None):
+        doc = self.doc if doc is None else doc
+        cos, sin = (self._cos, self._sin) if angle is None else (
+            math.cos(math.radians(angle)), math.sin(math.radians(angle)))
+        w = abs(cos) * doc.w + abs(sin) * doc.h
+        h = abs(sin) * doc.w + abs(cos) * doc.h
+        sx = (self.width() - 64) / w
+        sy = (self.height() - 64) / h
+        zoom = min(sx, sy)
+        if doc.pixel_art and zoom >= 1:
+            zoom = math.floor(zoom)
+        limit = PIXEL_MAX_ZOOM if doc.pixel_art else (
+            HIRES_MAX_ZOOM if max(doc.w, doc.h) >= HIRES_EDGE else MAX_ZOOM)
+        return max(MIN_ZOOM, min(limit, zoom))
+
     def fit(self):
         if not self.width() or not self.height():
             return
         self._auto_fit = True
-        w = abs(self._cos) * self.doc.w + abs(self._sin) * self.doc.h
-        h = abs(self._sin) * self.doc.w + abs(self._cos) * self.doc.h
-        sx = (self.width() - 64) / w
-        sy = (self.height() - 64) / h
-        zoom = min(sx, sy)
-        if self.doc.pixel_art and zoom >= 1:
-            zoom = math.floor(zoom)
-        self.zoom = self._bounded_zoom(zoom)
+        self.zoom = self.fit_zoom()
         self.center()
         self.zoomChanged.emit(self.zoom)
         self._text_follow()
@@ -732,6 +740,7 @@ class Canvas(QWidget):
         if getattr(self, "_auto_fit", True):
             self.fit()
         else:
+            self.zoomChanged.emit(self.zoom)
             self.update()
 
     def _bounded_zoom(self, zoom):
@@ -862,6 +871,19 @@ class Canvas(QWidget):
                         self._smooth_view())
         visible = self._visible_doc_rect(QRectF(damage))
         self._draw_composite(p, visible, paper, gpu)
+        if self.filter_view_changed is not None:
+            self.filter_view_changed()
+        if self.filter_preview is not None:
+            image, work, view_bounds, selection = self.filter_preview
+            if visible.intersects(QRectF(view_bounds)):
+                p.save()
+                p.setClipRect(view_bounds, Qt.IntersectClip)
+                if selection is not None:
+                    p.setClipPath(selection, Qt.IntersectClip)
+                p.fillRect(view_bounds, self._checker_brush())
+                p.setRenderHint(QPainter.SmoothPixmapTransform, not self.doc.pixel_art)
+                p.drawImage(QRectF(work), image, QRectF(image.rect()))
+                p.restore()
         p.restore()
 
         self._draw_texts_outside(p)
@@ -1076,7 +1098,7 @@ class Canvas(QWidget):
             self.colorPicked.emit(self.color)
 
     def _tool_cursor(self):
-        if self.tool in ("brush", "eraser", "smudge", "sharpen", "liquify"):
+        if self.tool in ("brush", "eraser", "selection_brush", *RETOUCH_TOOLS):
             return Qt.BlankCursor
         if self.tool == "hand":
             return Qt.OpenHandCursor
@@ -1158,6 +1180,8 @@ class Canvas(QWidget):
                                                           or self._tf._mesh_preview is not None)))
         elif self.doc.pixel_art and self._sel_path is not None:
             paths.append(self._pixel_selection_preview())
+        elif self.tool == "selection_brush" and self._sel_path is not None:
+            paths.append(self._sel_path)
         else:
             if self.doc.has_selection():
                 paths.append(self.doc.selection)
@@ -1277,11 +1301,12 @@ class Canvas(QWidget):
                    time.monotonic() < getattr(self, "_range_preview_until", 0.0))
         if self.temporary_eyedropper or (not self._inside and not preview):
             return
-        if self.tool in ("sharpen", "liquify"):
+        if self.tool in LOCAL_RETOUCH_TOOLS or self.tool == "selection_brush":
             if self._inside and not self._panning:
                 p.setRenderHint(QPainter.Antialiasing)
                 p.setBrush(Qt.NoBrush)
-                radius = max(2, self.active_brush().size * self.zoom / 2)
+                size = self.selection_brush_size if self.tool == "selection_brush" else self.active_brush().size
+                radius = max(2, size * self.zoom / 2)
                 for color, width in ((QColor("black"), 2.5), (QColor("white"), 1)):
                     p.setPen(QPen(color, width))
                     p.drawEllipse(self._mouse, radius, radius)
@@ -1354,8 +1379,9 @@ class Canvas(QWidget):
 
     def _cursor_region(self) -> QRegion:
         """单独刷新每个对称光标，避免扫过光标之间的空白区域。"""
-        if self.tool in ("sharpen", "liquify") and self._inside:
-            radius = max(2, self.active_brush().size * self.zoom / 2) + 3
+        if self._inside and (self.tool in LOCAL_RETOUCH_TOOLS or self.tool == "selection_brush"):
+            size = self.selection_brush_size if self.tool == "selection_brush" else self.active_brush().size
+            radius = max(2, size * self.zoom / 2) + 3
             return QRegion(QRectF(self._mouse.x() - radius, self._mouse.y() - radius,
                                   radius * 2, radius * 2).toAlignedRect())
         if not self._inside or self.tool not in ("brush", "eraser", "smudge"):
@@ -1440,7 +1466,7 @@ class Canvas(QWidget):
         return ("brush", "eraser", "bucket", "eyedropper")
 
     def _sel_tools(self):
-        return ("marquee", "ellipse", "lasso")
+        return ("marquee", "ellipse", "lasso", "selection_brush")
 
     def pointer_down(self, pos: QPointF, pressure: float, button=Qt.LeftButton,
                      mods=Qt.NoModifier):
@@ -1497,7 +1523,7 @@ class Canvas(QWidget):
         if button == Qt.RightButton:
             return
 
-        if self.tool in ("sharpen", "liquify") and not self._tablet_erase:
+        if self.tool in LOCAL_RETOUCH_TOOLS and not self._tablet_erase:
             self._begin_retouch(pos, pressure)
             return
 
@@ -1551,19 +1577,24 @@ class Canvas(QWidget):
             layer = self.doc.layer
             if layer is None:
                 return
-            if self.doc.is_locked(layer):
-                self.blocked.emit(f"「{layer.name}」已锁定，先解锁再画")
+            batch = self.multi_draw and len(self.layer_selection) > 1
+            targets = self._selected_editable_layers() if batch else [layer]
+            if not targets or (not batch and self.doc.is_locked(layer)):
+                self.blocked.emit("请选择可编辑的图层再绘画")
                 return
             self._stroke_pending = None
             self._stroke_timer.stop()
             erase = self.tool == "eraser" or self._tablet_erase
             brush = self.active_brush()
-            if self.uses_pixel_pen():
-                self._stroke = PixelStroke(self.doc, layer, int(round(brush.size)),
-                                          self.color, erase, self.symmetry)
-            else:
-                self._stroke = Stroke(self.doc, layer, brush, self.color,
-                                      erase=erase, sym=self.symmetry)
+            color = self.color
+            strokes = []
+            for target in targets:
+                if self.uses_pixel_pen():
+                    strokes.append(PixelStroke(self.doc, target, int(round(brush.size)),
+                                               color, erase, self.symmetry))
+                else:
+                    strokes.append(Stroke(self.doc, target, brush, color, erase=erase, sym=self.symmetry))
+            self._stroke = strokes[0] if len(strokes) == 1 else LayerStrokes(strokes)
             r = self._stroke.begin(self.screen_to_doc(pos), pressure)
             if not r.isEmpty() and not self.uses_pixel_pen():
                 self.brushUsed.emit()
@@ -1595,7 +1626,7 @@ class Canvas(QWidget):
                 self._text_move = [_hit, d0, _hit.x, _hit.y]
                 self.setCursor(Qt.ClosedHandCursor)
                 return
-            if self.move_auto_select and not self.doc.has_selection():
+            if self.move_auto_select and not self.doc.has_selection() and len(self.layer_selection) < 2:
                 picked = self.pick_layer_at(self.screen_to_doc(pos))
                 if picked is None and self._pick_skipped is not None:
                     self.blocked.emit(
@@ -1608,21 +1639,14 @@ class Canvas(QWidget):
             layer = self.doc.layer
             if layer is None:
                 return
-            targets = []
-            sel = [i for i in self.layer_selection
-                   if 0 <= i < len(self.doc.layers) and self.doc.layers[i].visible]
-            if len(sel) >= 2:
-                targets = [self.doc.layers[i] for i in sel]
-            else:
-                targets = [layer]
-            if self.doc.is_locked(layer) and len(targets) == 1:
-                self.blocked.emit(f"「{layer.name}」已锁定，先解锁再移动")
-                return
-            targets = [l for l in targets if not self.doc.is_locked(l)]
+            targets = self._selected_editable_layers()
             if not targets:
-                self.blocked.emit("选中的图层都被锁定了")
+                self.blocked.emit("请选择可编辑的图层再移动")
                 return
             self._moves = [MoveOp(self.doc, l) for l in targets]
+            if len(self._moves) > 1:
+                for op in self._moves:
+                    op.snap = False
             self._move = self._moves[0]
             self._move_start = self.screen_to_doc(pos)
             self.setCursor(Qt.ClosedHandCursor)
@@ -1644,16 +1668,16 @@ class Canvas(QWidget):
 
         if self.tool in self._sel_tools():
             self._sel_start = self.screen_to_doc(pos)
-            if mods & Qt.ShiftModifier:
-                self._sel_mode = "add"
-            elif mods & Qt.AltModifier:
+            if mods & Qt.AltModifier:
                 self._sel_mode = "sub"
+            elif mods & Qt.ShiftModifier or self.tool == "selection_brush":
+                self._sel_mode = "add"
             else:
                 self._sel_mode = "new"
             self._sel_points = [self._sel_start]
             self._sel_path = QPainterPath()
             self._pixel_sel_preview = None
-            if self.doc.pixel_art and self.tool != "lasso":
+            if self.tool == "selection_brush" or (self.doc.pixel_art and self.tool != "lasso"):
                 self._build_sel_preview(self._sel_start)
             self._ants_timer.start()
             self.update()
@@ -1742,7 +1766,10 @@ class Canvas(QWidget):
             return
 
         if self._stroke is not None or self._smudge is not None or self._retouch is not None:
-            self._stroke_pending = (QPointF(pos), pressure)
+            if self._stroke is not None and self._stroke_pending is not None:
+                self._stroke_pending.append((QPointF(pos), pressure))
+            else:
+                self._stroke_pending = [(QPointF(pos), pressure)]
             if not self._stroke_timer.isActive():
                 self._stroke_timer.start()
             return
@@ -1759,7 +1786,7 @@ class Canvas(QWidget):
             self._sym_hot = hot
             self._sync_cursor()
             self.update()
-        if self.tool in ("brush", "eraser", "smudge", "sharpen", "liquify"):
+        if self.tool in ("brush", "eraser", "selection_brush", *RETOUCH_TOOLS):
             # 只重画笔尖圈那一小块。整块画布重绘（合成图 + 棋盘 + 所有叠加层）
             # 在 200px 大笔刷下要十几毫秒，鼠标一动就是满帧重画 —— 看起来就是
             # 「圆圈跟不上手、卡卡的」。擦掉旧圈 + 画新圈，两个小方块就够。
@@ -1770,19 +1797,27 @@ class Canvas(QWidget):
             self._prev_cursor = cur
 
     def _flush_stroke_move(self):
-        """把合并后的最新笔触点真正落到 Stroke，避免鼠标事件排队。"""
+        """Paint every sampled brush point and recompose the combined damage once."""
         stroke = self._stroke or self._smudge or self._retouch
         if stroke is None or self._stroke_pending is None:
             self._stroke_timer.stop()
             return
-        pos, pressure = self._stroke_pending
+        pending = self._stroke_pending
         self._stroke_pending = None
-        r = stroke.move(self.screen_to_doc(pos), pressure)
-        region = getattr(stroke, "changed_region", None)
-        if region is not None and not r.isEmpty():
-            r = region
-        self._refresh(r)
-        self.pressureChanged.emit(pressure)
+        samples = [(self.screen_to_doc(pos), pressure) for pos, pressure in pending]
+        region = QRegion()
+        if hasattr(stroke, "move_many"):
+            rect = stroke.move_many(samples)
+            if not rect.isEmpty():
+                region = stroke.changed_region if stroke.changed_region is not None else QRegion(rect)
+        else:
+            for point, pressure in samples:
+                rect = stroke.move(point, pressure)
+                if not rect.isEmpty():
+                    damage = getattr(stroke, "changed_region", None)
+                    region |= damage if damage is not None else QRegion(rect)
+        self._refresh(region)
+        self.pressureChanged.emit(samples[-1][1])
 
     def _begin_retouch(self, pos, pressure):
         layer = self.doc.layer
@@ -1912,7 +1947,7 @@ class Canvas(QWidget):
             self._moves = None
             self.setCursor(Qt.SizeAllCursor)
             if abs(dx) > 0.01 or abs(dy) > 0.01:
-                edits = [op.finish(dx, dy) for op in ops]
+                edits = [op.finish(dx, dy, update_selection=(i == 0)) for i, op in enumerate(ops)]
                 edit = edits[0] if len(edits) == 1 else GroupEdit(edits, "移动图层")
                 self.doc.push(edit)
                 self.historyChanged.emit()
@@ -1957,26 +1992,46 @@ class Canvas(QWidget):
                 continue
             if not (0 <= x < layer.image.width() and 0 <= y < layer.image.height()):
                 continue
-            if layer.image.pixelColor(x, y).alpha() > 8:
+            mask = layer.mask_image()
+            coverage = 255
+            if mask is not None:
+                shade = mask.pixelColor(x, y)
+                coverage -= (shade.alpha() * (255 - shade.red()) + 127) // 255
+            if layer.image.pixelColor(x, y).alpha() * coverage > 8 * 255:
                 return i
         return None
 
     # ------------------------------------------------------------ 自由变换
+    def _selected_editable_layers(self):
+        doc = self.doc
+        selected = [doc.layers[i] for i in self.layer_selection if 0 <= i < len(doc.layers)]
+        if len(selected) < 2:
+            return [doc.layer] if doc.layer is not None and not doc.is_locked(doc.layer) else []
+        targets = [layer for layer in selected if doc.layer_state(layer)[0] and not doc.is_locked(layer)]
+        if doc.layer in targets:
+            targets.remove(doc.layer)
+            targets.insert(0, doc.layer)
+        return targets
+
     def begin_transform(self) -> bool:
-        layer = self.doc.layer
-        if layer is None:
-            return False
-        if self.doc.is_locked(layer):
-            self.blocked.emit(f"「{layer.name}」已锁定，先解锁再变换")
-            return False
         if self._tf is not None:
             return True
+        targets = self._selected_editable_layers()
+        if not targets:
+            self.blocked.emit("请选择可编辑的图层再变换")
+            return False
         self.commit_float()
-        transform = TransformOp(self.doc, layer)
-        if self.doc.pixel_art and not image_has_content(transform.content):
+        bounds = layer_transform_bounds(targets) if len(targets) > 1 and not self.doc.has_selection() else None
+        transform = TransformOp(self.doc, targets[0], bounds=bounds)
+        shared = transform.src_rect.toAlignedRect()
+        peers = [TransformOp(self.doc, layer, bounds=shared) for layer in targets[1:]]
+        if self.doc.pixel_art and not any(image_has_content(op.content) for op in [transform, *peers]):
             self.blocked.emit("当前图层或选区没有可变换的像素")
             return False
+        peers.extend(TransformOp(self.doc, layer.mask, bounds=shared, is_mask=True)
+                     for layer in targets if layer.mask is not None)
         self._tf = transform
+        self._tf_peers = peers
         self.tf_corner_mode = False
         self.tf_mesh_mode = False
         self._tf_step_t = 0.0
@@ -2090,15 +2145,23 @@ class Canvas(QWidget):
         if self._tf is not None:
             scale = (self.zoom * self.devicePixelRatioF()
                      if self._tf.mesh is not None and self._tf.w * self._tf.h > 180_000 else None)
-            damage = self._tf.render(viewport_scale=scale)
+            damage = self._render_transform_layers(scale)
             self.doc.recompose(damage)
             self.update()
 
     def _render_transform_drag(self):
         if self._tf is not None:
-            damage = self._tf.render(viewport_scale=self.zoom * self.devicePixelRatioF())
+            damage = self._render_transform_layers(self.zoom * self.devicePixelRatioF())
             self.doc.recompose(damage)
             self.update()
+
+    def _render_transform_layers(self, scale):
+        damage = self._tf.render(viewport_scale=scale)
+        state = self._tf.state()
+        for peer in self._tf_peers:
+            peer.set_state(state)
+            damage = damage.united(peer.render(viewport_scale=scale))
+        return damage
 
     def commit_transform(self):
         if self._tf is None:
@@ -2110,13 +2173,21 @@ class Canvas(QWidget):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             edit = op.finish()
+            if self._tf_peers:
+                edits = [edit]
+                for peer in self._tf_peers:
+                    peer.set_state(op.state())
+                    edits.append(peer.finish(update_selection=False))
+                edit = GroupEdit(edits, "自由变换")
         except MemoryError as error:
             self.cancel_transform()
+            self.doc.restore_selection(op.selection_before)
             self.blocked.emit(str(error))
             return
         finally:
             QApplication.restoreOverrideCursor()
         self._tf = None
+        self._tf_peers = []
         self._tf_mode = None
         self.doc.push(edit)
         self.doc.recompose()
@@ -2136,10 +2207,9 @@ class Canvas(QWidget):
         op = self._tf
         self._tf = None
         self._tf_mode = None
-        op.layer.image = QImage(op.before)
-        op.layer.off = op.off_before          # 画布外那部分也要还原
-        op.layer.off_pos = op.pos_before
-        op.layer.touch()
+        for target in [op, *self._tf_peers]:
+            target.cancel()
+        self._tf_peers = []
         self.doc.recompose()
         self.update()
         self._cursor_key = None
@@ -2462,12 +2532,25 @@ class Canvas(QWidget):
     # ------------------------------------------------------------ 选区
     def _build_sel_preview(self, cur: QPointF):
         path = QPainterPath()
-        if self.tool == "lasso":
-            self._sel_points.append(cur)
+        if self.tool in ("lasso", "selection_brush"):
+            if (self._sel_points[-1] - cur).manhattanLength() >= .25:
+                self._sel_points.append(cur)
             poly = QPainterPath(QPointF(self._sel_points[0]))
             for pt in self._sel_points[1:]:
                 poly.lineTo(pt)
-            path = poly
+            if self.tool == "lasso":
+                path = poly
+            elif len(self._sel_points) == 1:
+                radius = self.selection_brush_size / 2
+                path.addEllipse(self._sel_points[0], radius, radius)
+            else:
+                stroker = QPainterPathStroker()
+                stroker.setWidth(self.selection_brush_size)
+                stroker.setCapStyle(Qt.RoundCap)
+                stroker.setJoinStyle(Qt.RoundJoin)
+                # The raw stroked path can contain overlapping lobes at tight
+                # turns. Simplify the filled region before drawing marching ants.
+                path = stroker.createStroke(poly).simplified()
         else:
             if self.doc.pixel_art:
                 start = self._sel_start
@@ -2481,6 +2564,10 @@ class Canvas(QWidget):
                 path.addEllipse(r)
             else:
                 path.addRect(r)
+        if self.tool == "selection_brush" and not self.doc.pixel_art:
+            bounds = QPainterPath()
+            bounds.addRect(QRectF(self.doc.snap()))
+            path = self._combine_selection(path.intersected(bounds))
         self._sel_path = path
         self._pixel_sel_preview = None
 
@@ -2491,6 +2578,8 @@ class Canvas(QWidget):
                 return region.united(path)
             if self._sel_mode == "sub":
                 return region.subtracted(path)
+        elif self._sel_mode == "sub":
+            return QPainterPath()
         return path
 
     def _pixel_selection_preview(self):
@@ -2503,6 +2592,10 @@ class Canvas(QWidget):
         path = self._sel_path
         if self.doc.pixel_art and path is not None:
             self.doc.set_selection(self._pixel_selection_preview())
+            self.sync_selection_ants()
+            return
+        if self.tool == "selection_brush" and path is not None:
+            self.doc.set_selection(path)
             self.sync_selection_ants()
             return
         if path is None:
@@ -2644,6 +2737,9 @@ class Canvas(QWidget):
         super().mouseDoubleClickEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if (e.button() == Qt.LeftButton and (self._stroke is not None or self._sel_start is not None)
+                and (e.position() - self._mouse).manhattanLength() >= .25):
+            self.pointer_move(e.position(), self._pressure_for_mouse(e.position()))
         self.pointer_up()
 
     def tabletEvent(self, e):
@@ -2671,6 +2767,9 @@ class Canvas(QWidget):
         elif t == QEvent.TabletMove:
             self.pointer_move(pos, self._pressure)
         elif t == QEvent.TabletRelease:
+            if ((self._stroke is not None or self._sel_start is not None)
+                    and (pos - self._mouse).manhattanLength() >= .25):
+                self.pointer_move(pos, self._pressure)
             self.pointer_up()
             self._tablet_erase = False
         e.accept()
@@ -2795,6 +2894,12 @@ class Canvas(QWidget):
                 return
         # Esc：没有浮动副本 / 变换 / 文字编辑时，取消选区（比记 Ctrl+D 更符合直觉）。
         # 文字工具下**不接管** —— 那边 Esc 是「结束这段文字」，不能被选区抢走。
+        if e.key() == Qt.Key_Escape and self._sel_start is not None:
+            self._sel_start = self._sel_path = self._pixel_sel_preview = None
+            self._sel_points.clear()
+            self.sync_selection_ants()
+            e.accept()
+            return
         if (e.key() == Qt.Key_Escape and self.tool != "text"
                 and getattr(self, "_text", None) is None
                 and self.doc.has_selection()):

@@ -3,7 +3,7 @@
 from pathlib import Path
 import struct
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from layer_blend import PSD_BLEND_NAMES
 
@@ -30,23 +30,40 @@ def _check_header(stream):
     return width, height
 
 
-def _render_pixels(layer, notes):
-    from PIL import Image, ImageChops
+def _put_mask(target, psd_mask, doc, notes):
+    from core import FORMAT_ARGB
 
-    image = layer.topil()
-    if image is None:
-        return None
-    image = image.convert("RGBA")
-    if layer.has_mask() and not layer.mask.disabled:
-        mask = layer.mask
-        raster_mask = mask.topil(real=False)
-        if raster_mask is not None:
-            alpha_mask = Image.new("L", image.size, mask.background_color)
-            alpha_mask.paste(raster_mask.convert("L"), (mask.left - layer.left, mask.top - layer.top))
-            image.putalpha(ImageChops.multiply(image.getchannel("A"), alpha_mask))
-        if mask.parameters is not None:
-            notes.add("蒙版密度或羽化")
-    return image
+    raster = psd_mask.topil(real=False)
+    if raster is None:
+        notes.add("无法读取像素图层蒙版")
+        return
+    if psd_mask.parameters is not None:
+        notes.add("蒙版密度或羽化")
+    if raster.width > PSD_LIMIT or raster.height > PSD_LIMIT:
+        raise ValueError("像素图层蒙版超出尺寸上限。")
+    data = psd_mask.data
+    default = data.background_color
+    mask = target.add_mask(default)
+    mask.visible = not psd_mask.disabled
+    gray = raster.convert("L")
+    pixels = QImage(gray.tobytes(), gray.width, gray.height, gray.width, QImage.Format_Grayscale8)
+    origin = QPoint(data.left, data.top)
+    raster_rect = QRect(origin, pixels.size())
+    bounds = mask.image.rect().united(raster_rect)
+    if target.off is not None:
+        bounds = bounds.united(QRect(target.off_pos, target.off.size()))
+    if bounds.width() > PSD_LIMIT or bounds.height() > PSD_LIMIT:
+        bounds = mask.image.rect()
+        notes.add("画布外蒙版")
+    whole = mask.image if bounds == mask.image.rect() else QImage(bounds.size(), FORMAT_ARGB)
+    if whole.isNull():
+        raise MemoryError("无法为 PSD 蒙版分配内存。")
+    whole.fill(QColor(default, default, default))
+    painter = QPainter(whole)
+    painter.drawImage(origin - bounds.topLeft(), pixels)
+    painter.end()
+    if bounds != mask.image.rect():
+        mask.set_ext(whole, bounds.topLeft(), doc.w, doc.h)
 
 
 def _put_layer(doc, name, image, origin, group="", visible=True, opacity=1.0, blend="正常"):
@@ -75,6 +92,7 @@ def _put_layer(doc, name, image, origin, group="", visible=True, opacity=1.0, bl
             layer.off_pos = QPoint(origin)
         layer.has_content = True
     doc.layers.append(layer)
+    return layer
 
 
 def import_psd(path):
@@ -136,9 +154,10 @@ def import_psd(path):
             notes.add("文字、形状或智能对象已栅格化")
         if layer.width > PSD_LIMIT or layer.height > PSD_LIMIT:
             raise ValueError(f"图层「{layer.name}」超出 {PSD_LIMIT} 像素上限。")
-        image = _render_pixels(layer, notes)
-        _put_layer(doc, layer.name, image, QPoint(layer.left, layer.top), group, visible, opacity,
-                   blend or "正常")
+        target = _put_layer(doc, layer.name, layer.topil(), QPoint(layer.left, layer.top),
+                            group, visible, opacity, blend or "正常")
+        if layer.has_mask():
+            _put_mask(target, layer.mask, doc, notes)
 
     for layer in psd:
         add_layer(layer)

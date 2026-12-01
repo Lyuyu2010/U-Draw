@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Local sharpening and liquify strokes with sparse, reversible edits."""
+"""Local retouch strokes with sparse, reversible edits."""
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -13,7 +13,8 @@ from lazynp import np
 
 LIQUIFY_MODES = {"push": "推移", "expand": "膨胀", "pinch": "收缩",
                  "clockwise": "顺时针旋转", "counterclockwise": "逆时针旋转"}
-RETOUCH_TOOLS = ("smudge", "sharpen", "liquify")
+LOCAL_RETOUCH_TOOLS = ("sharpen", "liquify")
+RETOUCH_TOOLS = ("smudge", *LOCAL_RETOUCH_TOOLS)
 
 
 class RetouchStroke:
@@ -137,23 +138,33 @@ class SharpenStroke(RetouchStroke):
         self.protect = protect
 
     def _pixels(self, area, pixels, current, x, y, dx, dy, radius, delta, weight):
-        r = self.filter_radius
-        context = area.adjusted(-r, -r, r, r).intersected(self.layer.image.rect())
+        r = max(1, (self.filter_radius + 1) // 2)
+        support = 2 * r
+        context = area.adjusted(-support, -support, support, support).intersected(self.layer.image.rect())
         base = self.before.copy(self.layer.image, context)
         crop = area.translated(-context.topLeft())
         rows = np.s_[crop.top():crop.bottom()+1, crop.left():crop.right()+1]
         pixels = image_pixels(base).astype(np.float32)
         original = pixels[rows]
-        neighbor = _box(pixels, r)[rows]
+        luminance = (pixels[..., :1] * .0722 + pixels[..., 1:2] * .7152
+                     + pixels[..., 2:3] * .2126)
+        neighbor = _box(_box(np.concatenate((luminance, pixels[..., 3:4]), axis=2), r), r)[rows]
         alpha = original[..., 3:4]
-        soft_alpha = neighbor[..., 3:4]
-        color = original[..., :3] / np.maximum(alpha, .01)
-        soft_color = neighbor[..., :3] / np.maximum(soft_alpha, .01)
-        gain = 2.3 * weight[..., None]
+        color = original[..., :3] / np.maximum(alpha, 1)
+        original_luma = luminance[rows] / np.maximum(alpha, 1)
+        detail = original_luma - neighbor[..., :1] / np.maximum(neighbor[..., 1:], 1)
+        gain = 3.2 * weight[..., None]
         if self.protect:
-            gain = gain / (1 + 2 * np.abs(color - soft_color))
-        crisp_color = np.clip(color + (color - soft_color) * gain, 0, 1)
-        crisp_alpha = np.clip(alpha + (alpha - soft_alpha) * gain.max(axis=2, keepdims=True), 0, 255)
-        result = np.concatenate((crisp_color * crisp_alpha, crisp_alpha), axis=2)
+            gain /= 1 + 5 * np.abs(detail)
+        limit = .22 if self.protect else .38
+        change = np.clip(detail * gain, -limit, limit)
+        # Compress chroma uniformly only when the new luminance would clip.
+        target_luma = np.clip(original_luma + change, 0, 1)
+        chroma = color - original_luma
+        low, high = chroma.min(axis=2, keepdims=True), chroma.max(axis=2, keepdims=True)
+        gamut = np.minimum(1, np.minimum(target_luma / np.maximum(-low, 1e-6),
+                                         (1 - target_luma) / np.maximum(high, 1e-6)))
+        crisp = np.clip(target_luma + chroma * gamut, 0, 1)
+        result = np.concatenate((crisp * alpha, alpha), axis=2)
         stronger = np.max(np.abs(result - original), axis=2) > np.max(np.abs(current - original), axis=2)
         return np.where(stronger[..., None], np.rint(result), current).astype(np.uint8)

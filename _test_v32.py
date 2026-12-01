@@ -7,13 +7,14 @@ from tempfile import TemporaryDirectory
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, Qt, QTimer
+from PySide6.QtGui import QColor, QHelpEvent, QImage, QPainter, QPainterPath
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QToolButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog, QToolButton, QToolTip
 
 import brushes
 import filters
+from layer_blend import BLEND_CHOICES
 import preferences
 from brush_tip import import_tip, read_tip
 from color_picker import parse_rgb
@@ -114,9 +115,28 @@ def test_liquify_and_filters(win):
     canvas.pointer_move(canvas.doc_to_screen(QPointF(97, 129)), 1)
     canvas.pointer_up()
     assert doc.layer.image != before and doc.layer.image.pixelColor(250, 190) == QColor("blue")
-    assert not np.array_equal(image_pixels(doc.layer.image)[..., 3], image_pixels(before)[..., 3])
+    assert np.array_equal(image_pixels(doc.layer.image)[..., 3], image_pixels(before)[..., 3])
     assert doc.undo() and doc.layer.image == before
-    print("OK grouped liquify and sharpen operate locally, finish per stroke, undo and sharpen alpha edges")
+    print("OK grouped liquify and sharpen operate locally, finish per stroke and undo")
+
+    # Smooth transitions of a single hue stay that hue at maximum radius.
+    doc.layer.image.fill(Qt.transparent)
+    for x in range(64, 180):
+        gray = min(105, max(20, (x - 90) * 7))
+        color = QColor(gray + 95, gray + 40, gray + 20, 190)
+        painter = QPainter(doc.layer.image)
+        painter.fillRect(x, 60, 1, 120, color)
+        painter.end()
+    before = doc.layer.image.copy()
+    canvas.sharpen_radius = 12
+    canvas.pointer_down(canvas.doc_to_screen(QPointF(96, 111)), 1)
+    canvas.pointer_up()
+    assert doc.layer.image != before
+    for x in range(75, 160):
+        initial, current = (image.pixelColor(x, 111) for image in (before, doc.layer.image))
+        assert current.alpha() == initial.alpha()
+        assert abs(current.hsvHue() - initial.hsvHue()) <= 2
+    assert doc.undo() and doc.layer.image == before
 
 
 def test_color(win):
@@ -141,6 +161,12 @@ def test_color(win):
     assert parse_rgb("255,0,0").name() == "#ff0000"
     assert parse_rgb("rgb(255, 0, 0)").name() == "#ff0000"
     assert parse_rgb("#ff0000") is None and parse_rgb("330, blue, -1") is None
+    swatches = panel.swatches
+    for index, (name, value) in enumerate(swatches.SWATCHES):
+        pos = QPoint(int((index % 12 + .5) * swatches.width() / 12), 10 + index // 12 * 21)
+        app.sendEvent(swatches, QHelpEvent(QEvent.ToolTip, pos, swatches.mapToGlobal(pos)))
+        assert QToolTip.text() == f"{name}  {value}"
+    QToolTip.hideText()
     win.resize(1000, 760)
     for style in ("square", "triangle", "disc"):
         panel.set_picker_style(style)
@@ -151,6 +177,62 @@ def test_color(win):
             assert QRectF(panel.body.rect()).contains(rect), (style, child, rect, panel.body.rect())
         assert panel._scroll is None
     print("OK all palette controls fit minimum window, single RGB field and persisted palette style")
+
+
+def test_selection_and_tool_groups(win):
+    doc = test_document(win)
+    canvas = win.canvas
+    assert "soft_light" not in win.rail._tool_menu_actions
+    action = next(action for action in win.actions() if action.text() == "选择当前图层绘制区域")
+    action.trigger()
+    assert doc.selection.contains(QPointF(80.5, 82.5)) and doc.selection.contains(QPointF(251.5, 192.5))
+    assert not doc.selection.contains(QPointF(170.5, 75.5))
+    assert doc.undo() and not doc.has_selection()
+    win.rail.select("brush")
+    app.processEvents()
+    assert win._multi_draw_check.isHidden()
+    win.layers_panel.select_all_layers()
+    assert win._multi_draw_check.isVisible()
+    win.layers_panel.select(doc.active)
+    assert win._multi_draw_check.isHidden()
+    canvas.setFocus()
+    QTest.keyClick(canvas, Qt.Key_B, Qt.ShiftModifier)
+    assert canvas.tool == "selection_brush"
+    canvas.selection_brush_size = 14
+    start = canvas.doc_to_screen(QPointF(25, 30))
+    end = canvas.doc_to_screen(QPointF(70, 31))
+    canvas.pointer_down(start, 1)
+    canvas.pointer_move(end, 1)
+    canvas.pointer_up()
+    assert doc.selection.contains(QPointF(50, 30)) and not doc.selection.contains(QPointF(50, 45))
+    point = canvas.doc_to_screen(QPointF(50, 30))
+    canvas.pointer_down(point, 1, mods=Qt.AltModifier)
+    canvas.pointer_up()
+    assert not doc.selection.contains(QPointF(50, 30)) and doc.selection.contains(QPointF(30, 30))
+    assert doc.undo() and doc.selection.contains(QPointF(50, 30))
+    canvas.selection_brush_size = 40
+    canvas.pointer_down(canvas.doc_to_screen(QPointF(60, 30)), 1)
+    for x, y in ((80, 50), (90, 60), (91, 61), (89, 60), (94, 64), (92, 63), (107, 77)):
+        canvas.pointer_move(canvas.doc_to_screen(QPointF(x, y)), 1)
+    actual = canvas._sel_path
+    assert len(actual.toSubpathPolygons()) == 1
+    assert actual.contains(QPointF(28, 30)) and actual.contains(QPointF(100, 70))
+    assert not actual.contains(QPointF(78, 98))
+    canvas.pointer_up()
+    assert doc.selection == actual
+    for key in ("select", "shape", "smudge"):
+        button = win.rail.buttons[key]
+        shown = []
+        button.menu().aboutToShow.connect(lambda: shown.append(True))
+        QTimer.singleShot(35, button.menu().close)
+        QTest.mouseClick(button, Qt.RightButton)
+        assert shown
+    win.rail.select("rect")
+    app.processEvents()
+    checkbox = next(w for w in win.findChildren(QCheckBox) if w.text() == "填充" and w.isVisible())
+    QTest.mouseClick(checkbox, Qt.LeftButton)
+    assert checkbox.isChecked() == canvas.shape_fill
+    print("OK canvas content selection, brush add/subtract, tool-group right-click, and shared fill indicator")
 
 
 def test_beta3_workspace_and_eraser(win):
@@ -247,6 +329,46 @@ def test_brush_and_blend(win, folder):
     assert doc.undo() and doc.layer.blend == "正常" and doc.composite == composite
     print("OK preset library, colored and monochrome tips through packs, blend undo and UD/PSD round trips")
 
+    combo = win.layers_panel.blend
+    assert tuple(combo.itemText(i) for i in range(combo.count())) == BLEND_CHOICES
+    top = doc.layer
+    top.image.fill(QColor(192, 192, 192))
+    backdrop = QColor(96, 96, 96)
+    doc.layers[0].image.fill(backdrop)
+    samples = {"覆盖": 145, "颜色加深": 44, "滤色": 216, "线性加深": 33,
+               "柔光": 126, "颜色减淡": 255, "正片叠底": 72, "添加": 255}
+    for mode, expected in samples.items():
+        combo.setCurrentText(mode)
+        combo.activated.emit(combo.currentIndex())
+        actual = doc.composite.pixelColor(64, 64).red()
+        assert abs(actual - expected) <= 3, (mode, actual, expected)
+    top.blend = "添加"
+    top.opacity = .5
+    doc.recompose()
+    assert abs(doc.sample(40, 40).red() - 176) <= 1
+    doc.layers[0].image.fill(Qt.transparent)
+    top.image.fill(QColor(192, 120, 60, 100))
+    doc.recompose()
+    transparent = doc.sample(40, 40)
+    assert transparent.alpha() == 50 and abs(transparent.red() - 192) <= 4
+    doc.layers[0].image.fill(QColor(180, 70, 70))
+    top.image.fill(QColor(70, 160, 70))
+    top.opacity, top.blend = 1.0, "色相"
+    doc.recompose()
+    hue = doc.sample(40, 40)
+    assert hue.green() > hue.red() == hue.blue()
+    assert abs(.30 * hue.red() + .59 * hue.green() + .11 * hue.blue() - 103) <= 1
+    assert doc.flatten() == doc.composite
+    assert doc.floating_preview(QRectF(32, 32, 20, 20).toRect(), top, QImage(), QPointF()).pixelColor(8, 8) == hue
+    for mode in ("色相", "线性加深", "添加"):
+        top.blend = mode
+        doc.recompose()
+        save_project(doc, project)
+        export_psd(doc, psd)
+        assert load_project(project).composite == doc.composite
+        assert import_psd(psd)[0].composite == doc.composite
+    print("OK nine blend choices, source-over alpha, hue luminosity, preview and PSD round trips")
+
 
 def test_brush_categories(win, folder):
     from brush_studio import BrushStudio
@@ -290,6 +412,7 @@ with TemporaryDirectory() as temp:
     app.processEvents()
     test_mesh(win)
     test_liquify_and_filters(win)
+    test_selection_and_tool_groups(win)
     test_color(win)
     test_beta3_workspace_and_eraser(win)
     test_brush_and_blend(win, folder)

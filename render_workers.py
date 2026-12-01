@@ -7,16 +7,28 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QImage, QPainter
 from shiboken6 import VoidPtr
+from layer_mask import masked_patch
+from layer_blend import draw_layer
 
 MAX_WORKERS = max(1, min(8, (os.cpu_count() or 1) // 2))
 PARALLEL_PIXELS = 1_048_576
 _pool = None
 
 
-def _paint_layers(target, rect, clip, layers, offset=0, modes=None):
+def _paint_layers(target, rect, clip, layers, offset=0, modes=None, masks=None):
+    if modes is not None and any(isinstance(mode, str) for mode in modes):
+        painter = QPainter(target)
+        if clip is not None:
+            painter.setClipRegion(clip)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.fillRect(rect, Qt.transparent)
+        painter.end()
+        for i, (image, opacity) in enumerate(layers):
+            draw_layer(target, image, opacity, modes[i], rect, clip, masks[i] if masks else None)
+        return
     painter = QPainter(target)
     try:
         painter.translate(0, -offset)
@@ -33,7 +45,15 @@ def _paint_layers(target, rect, clip, layers, offset=0, modes=None):
             elif i or not first_covers_rect:
                 painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
             painter.setOpacity(opacity)
-            painter.drawImage(rect, image, rect)
+            mask = masks[i] if masks else None
+            if mask is None:
+                painter.drawImage(rect, image, rect)
+                continue
+            for y in range(rect.y(), rect.bottom() + 1, 768):
+                for x in range(rect.x(), rect.right() + 1, 768):
+                    tile = rect.intersected(QRect(x, y, 768, 768))
+                    if clip is None or clip.intersects(tile):
+                        painter.drawImage(tile.topLeft(), masked_patch(image, mask, tile))
     finally:
         painter.end()
 
@@ -60,13 +80,13 @@ def available_workers():
     return MAX_WORKERS if _native_blend() is not None else 1
 
 
-def composite_layers(target, rect, clip, layers, modes=None):
+def composite_layers(target, rect, clip, layers, modes=None, masks=None):
     """Finish all raster work before the view or any edit can read the result."""
     pixels = rect.width() * rect.height()
     jobs = min(MAX_WORKERS, pixels // PARALLEL_PIXELS, rect.height() // 32)
     blend = _native_blend() if jobs >= 2 and len(layers) >= 2 else None
-    if modes is not None or blend is None or (clip is not None and clip.rectCount() > 1):
-        _paint_layers(target, rect, clip, layers, modes=modes)
+    if masks or modes is not None or blend is None or (clip is not None and clip.rectCount() > 1):
+        _paint_layers(target, rect, clip, layers, modes=modes, masks=masks)
         return
     width, size = target.width(), target.size()
     if (target.format() != QImage.Format_ARGB32_Premultiplied

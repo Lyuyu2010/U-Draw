@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QPushButton
 
 app = QApplication([])
 import filters
@@ -148,17 +148,17 @@ locked.image.fill(QColor("cyan"))
 locked.locked = True
 hidden_before, locked_before = QImage(hidden.image), QImage(locked.image)
 menu["黑白"].trigger()
-batch = next(cb for cb in win.findChildren(QCheckBox) if cb.text() == "应用所有图层")
-batch.setChecked(True)
+batch = next(cb for cb in win.findChildren(QComboBox) if cb.accessibleName() == "滤镜应用范围")
+batch.setCurrentIndex(batch.findData("all"))
 app.processEvents()
 check("所有图层预览也可以取消", layer.image.pixelColor(50, 50).name() != base)
 win._filter_cancel()
 check("批量取消恢复原图", hidden.image == hidden_before and layer.image.pixelColor(50, 50).name() == base)
 menu["黑白"].trigger()
 app.processEvents()
-batch = next(cb for cb in win.findChildren(QCheckBox)
-             if cb.text() == "应用所有图层" and cb.isVisible())
-batch.setChecked(True)
+batch = next(cb for cb in win.findChildren(QComboBox)
+             if cb.accessibleName() == "滤镜应用范围" and cb.isVisible())
+batch.setCurrentIndex(batch.findData("all"))
 win._filter_apply()
 check("隐藏的未锁定图层也生效", hidden.image != hidden_before and not hidden.visible)
 check("锁定图层保持原样", locked.image == locked_before)
@@ -180,8 +180,8 @@ app.processEvents()
 check("换滤镜不会偷偷应用", len(doc.undo_stack) == undo_before, len(doc.undo_stack))
 check("当前预览的是高斯模糊", win._filter_state["key"] == "blur", win._filter_state["key"])
 check("换滤镜后基准仍是原图",
-      win._filter_state["base"]["before"].pixelColor(50, 50).name() == base,
-      win._filter_state["base"]["before"].pixelColor(50, 50).name())
+      win._filter_targets(win._filter_state)[0]["before"].pixelColor(50, 50).name() == base,
+      win._filter_targets(win._filter_state)[0]["before"].pixelColor(50, 50).name())
 win._filter_cancel()
 
 # 参数调节

@@ -121,14 +121,17 @@ def check_export(win):
         path = str(Path(folder) / "图层.png")
         original_exec = QFileDialog.exec
         original_selected = QFileDialog.selectedFiles
+        original_percent = win._export_percent
         QFileDialog.exec = lambda self: QDialog.Accepted
         QFileDialog.selectedFiles = lambda self: [path]
+        win._export_percent = lambda **kwargs: 100
         try:
             action = next(a for a in win.actions() if a.text() == "导出单个图层为 PNG…")
             action.trigger()
         finally:
             QFileDialog.exec = original_exec
             QFileDialog.selectedFiles = original_selected
+            win._export_percent = original_percent
         png = QImage(path)
         assert png.size() == layer.image.size()
         assert png.dotsPerMeterX() == 5000

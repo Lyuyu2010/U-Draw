@@ -143,7 +143,7 @@ class DocStrip(QWidget):
 
             p.setPen(QColor(C.TEXT_FAINT))
             p.drawText(r.adjusted(0, 0, -24, 0), Qt.AlignVCenter | Qt.AlignRight,
-                       f"{int(round(it.get('zoom', 1.0) * 100))}%")
+                       it.get("zoom_text", f"{int(round(it.get('zoom', 1.0) * 100))}%"))
 
             cr = QRect(r.right() - 21, r.top() + (r.height() - 15) // 2, 15, 15)
             hover = (self._hover_close == i)

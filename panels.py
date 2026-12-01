@@ -10,14 +10,14 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QCheckBox, QCo
                                QDialog, QDialogButtonBox,
                                QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLayout, QLineEdit, QMenu,
-                               QScrollArea, QSizePolicy, QSlider, QToolButton, QVBoxLayout,
+                               QScrollArea, QSizePolicy, QSlider, QToolButton, QToolTip, QVBoxLayout,
                                QWidget)
 
 import brushes
 import dialogs
 import icons
 from color_picker import ColorWheel, format_rgb, parse_rgb
-from layer_blend import BLEND_MODES
+from layer_blend import BLEND_CHOICES, BLEND_MODES
 from brush_thumbs import popup_pixmap, thumb_pixmap
 from brushes import (USER_GROUP, all_groups, builtin_origin, export_brush,
                      export_group as export_group_file, import_pack, load_library,
@@ -695,14 +695,17 @@ class HueBar(QWidget):
 
 class SwatchGrid(QWidget):
     picked = Signal(QColor)
+    SWATCHES = (
+        ("黑色", "#000000"), ("深灰", "#404040"), ("中灰", "#808080"), ("浅灰", "#BFBFBF"),
+        ("白色", "#FFFFFF"), ("深红", "#7F0000"), ("红色", "#FF0000"), ("橙色", "#FF7F00"),
+        ("金黄", "#FFD400"), ("黄绿", "#7FFF00"), ("绿色", "#00A000"), ("青色", "#00FFFF"),
+        ("亮蓝", "#0070FF"), ("深蓝", "#00007F"), ("蓝紫", "#7F00FF"), ("品红", "#FF00FF"),
+        ("棕色", "#8B5A2B"), ("浅棕", "#D2B48C"), ("麦色", "#F5DEB3"), ("深青灰", "#2F4F4F"),
+        ("藏蓝", "#1E3A8A"), ("靛紫", "#4B0082"), ("深品红", "#8B008B"), ("粉色", "#FFC0CB"),
+    )
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.colors = [
-            "#000000", "#404040", "#808080", "#BFBFBF", "#FFFFFF", "#7F0000", "#FF0000", "#FF7F00",
-            "#FFD400", "#7FFF00", "#00A000", "#00FFFF", "#0070FF", "#00007F", "#7F00FF", "#FF00FF",
-            "#8B5A2B", "#D2B48C", "#F5DEB3", "#2F4F4F", "#1E3A8A", "#4B0082", "#8B008B", "#FFC0CB",
-        ]
         self.COLS = 12
         self.ROWS = 2
         self.setFixedHeight(42)
@@ -715,7 +718,7 @@ class SwatchGrid(QWidget):
         rows = self.ROWS
         w = self.width() / cols
         h = self.height() / rows
-        for i, c in enumerate(self.colors[:cols * rows]):
+        for i, (_, c) in enumerate(self.SWATCHES):
             x = (i % cols) * w
             y = (i // cols) * h
             p.fillRect(QRectF(x, y, w - 1, h - 1), QColor(c))
@@ -724,13 +727,34 @@ class SwatchGrid(QWidget):
             p.drawRect(QRectF(x + 0.5, y + 0.5, w - 2, h - 2))
         p.end()
 
-    def mousePressEvent(self, e):
-        cols = self.COLS
-        w = self.width() / cols
+    def _swatch_at(self, pos):
+        w = self.width() / self.COLS
         h = self.height() / self.ROWS
-        i = int(e.position().y() // h) * cols + int(e.position().x() // w)
-        if 0 <= i < len(self.colors):
-            self.picked.emit(QColor(self.colors[i]))
+        if not QRectF(self.rect()).contains(QPointF(pos)) or w <= 0:
+            return None
+        col, row = int(pos.x() // w), int(pos.y() // h)
+        rect = QRectF(col * w, row * h, w - 1, h - 1)
+        if 0 <= col < self.COLS and 0 <= row < self.ROWS and rect.contains(QPointF(pos)):
+            return self.SWATCHES[row * self.COLS + col], rect.toAlignedRect()
+        return None
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip:
+            hit = self._swatch_at(event.pos())
+            if hit is None:
+                QToolTip.hideText()
+                event.ignore()
+            else:
+                (name, color), rect = hit
+                QToolTip.showText(event.globalPos(), f"{name}  {color}", self, rect)
+            return True
+        return super().event(event)
+
+    def mousePressEvent(self, event):
+        hit = self._swatch_at(event.position())
+        if hit is not None and event.button() == Qt.LeftButton:
+            (_, color), _ = hit
+            self.picked.emit(QColor(color))
 
 
 class RecentSwatches(QWidget):
@@ -3209,7 +3233,7 @@ class LayersPanel(QWidget):
         # 洋葱皮 / 层数还在右边原来的位置。前面挂「混合模式」四个字，
         # 免得只看到一个「正常」不知道是干什么的。
         self.blend = NoWheelCombo(self)
-        self.blend.addItems(list(BLEND_MODES))
+        self.blend.addItems(BLEND_CHOICES)
         self.blend.setAccessibleName("图层混合模式")
         self.blend.setToolTip("当前图层的混合模式")
         self.blend.setFixedHeight(21)
@@ -3370,15 +3394,11 @@ class LayersPanel(QWidget):
                                or getattr(cv, "_smudge", None) is not None):
             self._thumb_timer.start()      # 等这一笔结束再说
             return
-        idx = self.doc.active
-        if not (0 <= idx < len(self.doc.layers)):
-            return
-        layer = self.doc.layers[idx]
         for row in self._layer_rows():
-            if row.layer is layer:
-                row.thumb.setPixmap(layer.thumb(42, 30))
+            if row.layer._thumb is None:
+                row.thumb.setPixmap(row.layer.thumb(42, 30))
+            if row.layer is self.doc.layer:
                 row.meta.setText(row._meta_text())
-                return
 
     def update_drag(self, global_pos):
         if getattr(self, "_drag_row", None) is None:
@@ -3516,6 +3536,11 @@ class LayersPanel(QWidget):
     # -- 绑定文档
     def set_document(self, doc):
         self.finish_opacity()
+        if self.doc is not doc:
+            self.selected = {doc.active} if doc is not None else set()
+            self.selected_texts.clear()
+            self.active_text = None
+            self._empty_ok = False
         self.doc = doc
         self.refresh()
 
@@ -3677,6 +3702,18 @@ class LayersPanel(QWidget):
         self._sync_active()
         self.activeChanged.emit()
         self.selectionChanged.emit()
+
+    def select_all_layers(self):
+        if self.doc is None:
+            return
+        self.active_text = None
+        self.selected_texts.clear()
+        self._empty_ok = False
+        self.selected = set(range(len(self.doc.layers)))
+        self._sync_active()
+        self.activeChanged.emit()
+        self.selectionChanged.emit()
+        self.hintRequested.emit(f"已选中 {len(self.selected)} 个像素图层")
 
     def _sync_active(self):
         """只更新选中态，不重建行控件（重建会打断正在进行的拖动）。"""
@@ -3959,7 +3996,15 @@ class LayersPanel(QWidget):
         active_layer = self.doc.layer
         self.blend.setEnabled(active_layer is not None and self.doc.active in self.selected
                               and not self.doc.is_locked(active_layer) and self.active_text is None)
-        self.blend.setCurrentText(active_layer.blend if active_layer else "正常")
+        name = active_layer.blend if active_layer else "正常"
+        if name == "叠加":
+            name = "覆盖"
+        # Older projects can still display their original mode on the active layer.
+        if self.blend.count() > len(BLEND_CHOICES):
+            self.blend.removeItem(len(BLEND_CHOICES))
+        if name not in BLEND_CHOICES and name in BLEND_MODES:
+            self.blend.addItem(name)
+        self.blend.setCurrentText(name)
         if self.active_text is not None and 0 <= self.active_text < len(self.doc.texts):
             it = self.doc.texts[self.active_text]
             self.opacity.setEnabled(False)
@@ -4164,6 +4209,7 @@ class LayersPanel(QWidget):
         a_dup.triggered.connect(lambda: self.added.emit(2))
         a_export = m.addAction("导出此图层为 PNG…")
         a_export.triggered.connect(lambda: self.exportRequested.emit(layer))
+        m.addSeparator()
         a_del = m.addAction("删除图层\tBackspace")
         a_del.setEnabled(not getattr(layer, "is_bg", False) and len(self.doc.layers) > 1)
         a_del.triggered.connect(lambda: self.added.emit(3))

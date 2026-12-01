@@ -9,7 +9,7 @@ from color_picker import PICKER_STYLES
 from PySide6.QtGui import QKeySequence
 
 APP_NAME = "U Draw"
-APP_VERSION = "3.3.2"
+APP_VERSION = "3.5.0"
 DEFAULT_UNDO_LIMIT = 60
 MAX_UNDO_LIMIT = 500
 DEFAULT_AUTOSAVE_MINUTES = 5
@@ -28,7 +28,7 @@ COMMANDS = {
     "撤销": ("Ctrl+Z",), "重做": ("Ctrl+Y", "Ctrl+Shift+Z"),
     "剪切": ("Ctrl+X",), "复制": ("Ctrl+C",), "粘贴": ("Ctrl+V",),
     "移到新层": ("Ctrl+Shift+J",), "自由变换": ("Ctrl+T",),
-    "全选": ("Ctrl+A",), "取消选择": ("Ctrl+D",),
+    "全选": ("Ctrl+Alt+A",), "全选图层": ("Ctrl+A",), "取消选择": ("Ctrl+D",),
     "反选": ("Ctrl+Shift+I",), "清除内容": ("Shift+Backspace", "Shift+Del"),
     "用前景色填充": ("Ctrl+Backspace",), "删除": ("Del", "Backspace"),
     "新建图层": ("Ctrl+Shift+N",), "复制图层": ("Ctrl+J",),
@@ -43,6 +43,7 @@ COMMANDS = {
     "锐化": ("Shift+S",), "液化": ("Shift+L",),
     "填充": ("G",), "吸管": ("I",), "矩形选框": ("M",),
     "椭圆选框": ("Shift+M",), "套索": ("L",), "矩形工具": ("U",),
+    "选区画笔": ("Shift+B",),
     "切换形状": ("Shift+U",), "文字": ("T",), "抓手": ("H",),
     "临时抓手": ("Space",), "缩小笔径": ("[",), "放大笔径": ("]",),
     "交换前景和背景色": ("X",), "压感控制大小": ("Shift+P",),

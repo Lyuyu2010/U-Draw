@@ -284,6 +284,14 @@ def _draw(p: QPainter, name: str):
         p.drawArc(QRectF(12.4, 4.2, 5.6, 5.6), -55 * 16, 110 * 16)
         p.drawArc(QRectF(12.4, 9.8, 5.6, 5.6), -55 * 16, 110 * 16)
 
+    elif name == "selection_brush":
+        guide = QPen(col, 1.25, Qt.DashLine)
+        p.setPen(guide)
+        p.drawRoundedRect(QRectF(2.6, 2.6, 14.8, 14.8), 2.5, 2.5)
+        p.setPen(QPen(col, 1.9, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(6.8, 13), QPointF(13.1, 6.7))
+        p.drawLine(QPointF(8, 12.7), QPointF(6.8, 13))
+
     elif name == "sharpen":
         p.drawLine(QPointF(4, 15), QPointF(9.7, 4))
         p.drawLine(QPointF(9.7, 4), QPointF(16, 15))

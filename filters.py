@@ -12,10 +12,13 @@
 所以 `_to_arr` 取出来要换一次顺序，`_from_arr` 再换回去。
 """
 
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QImage, QPainter
 from PIL import Image, ImageFilter
 
 from lazynp import np
+from layer_mask import masked_patch
+from layer_blend import draw_layer
 
 
 # ---------------------------------------------------------------- 转换
@@ -307,3 +310,89 @@ def apply_filter(key: str, img: QImage, **params) -> QImage:
         if k in kw or (key == "line_art" and k == "paper"):
             kw[k] = v
     return fn(img, **kw)
+
+
+FILTER_PREVIEW_PIXELS = 4_000_000
+FILTER_TILE = 768
+_FORMAT = QImage.Format_ARGB32_Premultiplied
+
+
+def apply_large_filter(key, source, rect, selection, params):
+    """Apply at full resolution without full-resolution convolution scratch buffers."""
+    out = source.copy()
+    if out.isNull():
+        raise MemoryError("无法分配滤镜图层")
+    painter = QPainter(out)
+    painter.setCompositionMode(QPainter.CompositionMode_Source)
+    if selection is not None:
+        painter.setClipPath(selection)
+    area = rect.adjusted(-64, -64, 64, 64).intersected(source.rect())
+    try:
+        for y in range(rect.top(), rect.bottom() + 1, FILTER_TILE):
+            for x in range(rect.left(), rect.right() + 1, FILTER_TILE):
+                block = QRect(x, y, FILTER_TILE, FILTER_TILE).intersected(rect)
+                context = block.adjusted(-64, -64, 64, 64).intersected(area)
+                if key == "pixelate":
+                    size = params["size"]
+                    context.setLeft(area.x() + (block.x() - area.x()) // size * size)
+                    context.setTop(area.y() + (block.y() - area.y()) // size * size)
+                result = apply_filter(key, source.copy(context), **params)
+                if result.isNull():
+                    raise MemoryError("无法分配滤镜区块")
+                painter.drawImage(block, result, block.translated(-context.topLeft()))
+    finally:
+        painter.end()
+    return out
+
+
+def filter_view_preview(key, params, snapshot, previous_sources):
+    """Composite a bounded preview patch from read-only image snapshots."""
+    view, work, layers = snapshot
+    count = len(layers)
+    limit = max(512, round(1152 / max(1, count) ** .35))
+    scale = min(1., limit / max(work.width(), work.height()))
+    size = QSize(max(1, round(work.width() * scale)), max(1, round(work.height() * scale)))
+    output = QImage(size, _FORMAT)
+    if output.isNull():
+        raise MemoryError("无法分配滤镜预览")
+    output.fill(Qt.transparent)
+    cache = []
+
+    def sample_patch(image):
+        if scale == 1:
+            return image.copy(work)
+        if work == image.rect():
+            return image.scaled(size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        patch = QImage(size, _FORMAT)
+        if patch.isNull():
+            raise MemoryError("无法分配滤镜取样")
+        sample = QPainter(patch)
+        sample.setCompositionMode(QPainter.CompositionMode_Source)
+        sample.setRenderHint(QPainter.SmoothPixmapTransform)
+        sample.drawImage(QRectF(patch.rect()), image, QRectF(work))
+        sample.end()
+        return patch
+
+    for index, (image, opacity, mode, apply, mask) in enumerate(layers):
+        if previous_sources:
+            src, mask_sample = previous_sources[index]
+        else:
+            src = sample_patch(image)
+            mask_sample = sample_patch(mask) if mask is not None else None
+        cache.append((src, mask_sample))
+        layer = src
+        if apply:
+            settings = params.copy()
+            if key == "blur":
+                settings["radius"] *= scale
+            elif key == "pixelate":
+                settings["size"] = max(2, round(settings["size"] * scale))
+            elif key == "line_art":
+                settings["paper"] = not has_transparency(src)
+            layer = apply_filter(key, src, **settings)
+            if layer.isNull():
+                raise MemoryError("无法生成滤镜预览")
+        if mask_sample is not None:
+            layer = masked_patch(layer, mask_sample, layer.rect())
+        draw_layer(output, layer, opacity, mode)
+    return output, work, view, cache
