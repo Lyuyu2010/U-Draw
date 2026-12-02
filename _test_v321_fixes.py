@@ -59,6 +59,9 @@ wheel(lp.blend)
 wheel(lp.blend, 120)
 check("混合模式：滚轮不再换项", lp.blend.currentText() == before, lp.blend.currentText())
 
+win.inspector_tabs.setCurrentIndex(win.inspector_pages.indexOf(win.brush_panel))
+win.dock_split.setSizes([230, 400])
+app.processEvents()
 kind_before = win.brush_panel.kind_combo.currentIndex()
 for _ in range(3):
     wheel(win.brush_panel.kind_combo)
@@ -188,8 +191,9 @@ check("图层列表拿到了腾出来的高度", list_h >= 80, f"{list_h}px")
 win.reset_workspace()
 app.processEvents()
 sizes = win.dock_split.sizes()
-check("复位工作区：调色板依旧拿大头（没被图层区挤）", sizes[0] > sizes[3],
-      f"颜色 {sizes[0]} / 图层 {sizes[3]}")
+check("复位工作区：调色板与图层列表都可见",
+      len(sizes) == 2 and win.color_panel.isVisible() and win.layers_panel.isVisible(),
+      f"右栏分区 {sizes}")
 check("复位工作区：列表高度不回退", lp.scroll.height() >= 80, f"{lp.scroll.height()}px")
 
 print("\n结果:", "全部通过" if ok else "有失败项")

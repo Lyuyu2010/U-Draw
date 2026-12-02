@@ -51,7 +51,9 @@ def recovery_files():
 def load_recovery(path, title):
     from core import load_project
     doc = load_project(str(path))
-    doc.recovery_id = path.stem
+    # The recovered canvas only includes the active frame of legacy animations.
+    # Keep the original recovery archive available after saving or discarding this copy.
+    doc.recovery_id = None if getattr(doc, "legacy_animation_source", None) else path.stem
     doc.path = None
     doc.file_version = None
     doc.title = f"恢复 · {title}" if not title.startswith("恢复 · ") else title

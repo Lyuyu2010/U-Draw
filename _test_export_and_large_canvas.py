@@ -141,11 +141,10 @@ def check_fast_pointer_turn(win):
         win._add_doc(doc)
         win.rail.select("brush")
         canvas = win.canvas
-        canvas.brush.kind = "block"
-        canvas.brush.hardness = canvas.brush.flow = canvas.brush.opacity = 1
-        canvas.brush.size, canvas.brush.spacing = 108, .02
-        canvas.brush.angle, canvas.brush.angle_follow, canvas.brush.roundness = -90, 1, .45
-        canvas.brush.stabilize = .28
+        canvas.brush = Brush(kind="block", hardness=1, flow=1, opacity=1,
+                             size=108, spacing=.02, angle=-90, angle_follow=1,
+                             roundness=.45, stabilize=.28, pressure_size=False,
+                             pressure_opacity=False)
         canvas.color = QColor("red")
         def screen(x, y):
             return canvas.doc_to_screen(QPointF(x, y))

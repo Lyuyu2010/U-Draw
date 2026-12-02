@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """原版画笔的参数编辑、实时示例和独立试画区。"""
 import math
+from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -11,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from brushes import PREFERRED_KINDS, USER_GROUP, brush_description
-from brush_tip import CUSTOM_TIPS, import_tip, read_tip
+from brush_tip import CUSTOM_TIPS, import_tip, read_tip, stamp_image
 import dialogs
 from core import (
     Brush, KIND_NAMES, SPRAY_KINDS, STAMP_KINDS, Stroke, _PreviewDoc,
@@ -155,6 +156,12 @@ class BrushStudio(QDialog):
         super().__init__(parent)
         self.base = source.copy()
         self.draft = source.copy()
+        self._tip_sources = {}
+        self._tip_names = {}
+        self._tip_spacing = {}
+        if source.kind in CUSTOM_TIPS and source.tip_png:
+            self._tip_sources[source.kind] = source.tip_png
+            self._tip_spacing[source.kind] = source.spacing
         self.create = create
         self.color = QColor(color)
         self.controls = {}
@@ -238,14 +245,30 @@ class BrushStudio(QDialog):
                 self.controls[field] = control
                 if field == "kind":
                     self.tip_status = QLabel()
+                    self.tip_status.setTextFormat(Qt.PlainText)
                     self.tip_status.setWordWrap(True)
+                    bind_style(self.tip_status, lambda: f"color: {C.TEXT_DIM};")
+                    self.tip_preview = QLabel()
+                    self.tip_preview.setFixedSize(40, 40)
+                    self.tip_preview.setAlignment(Qt.AlignCenter)
+                    bind_style(self.tip_preview, lambda: (
+                        f"background: {C.ROW_SELECTED}; border: 1px solid {C.FIELD_BORDER};"
+                        "border-radius: 4px;"))
                     tip_buttons = QHBoxLayout()
                     for tip_kind, name in CUSTOM_TIPS.items():
                         button = QPushButton("导入" + name + "…")
+                        button.setToolTip("用图片透明度或灰度决定形状，随前景色上色"
+                                          if tip_kind == "custom_shape" else
+                                          "保留图片原色和背景，透明图案建议导入 PNG")
                         button.clicked.connect(lambda _=False, k=tip_kind: self.import_image_tip(k))
                         tip_buttons.addWidget(button)
                     form.addRow(tip_buttons)
-                    form.addRow(self.tip_status)
+                    tip_feedback = QWidget()
+                    feedback = QHBoxLayout(tip_feedback)
+                    feedback.setContentsMargins(0, 0, 0, 0)
+                    feedback.addWidget(self.tip_preview)
+                    feedback.addWidget(self.tip_status, 1)
+                    form.addRow(tip_feedback)
             scroll = QScrollArea()
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setWidgetResizable(True)
@@ -371,9 +394,19 @@ class BrushStudio(QDialog):
         self.mouse_pressure.setEnabled(b.pressure_size or b.pressure_opacity)
         self.color_button.setEnabled(b.mode == "paint")
         custom = b.kind in CUSTOM_TIPS
-        loaded = not read_tip(b.tip_png).isNull() if custom else True
+        source = read_tip(b.tip_png) if custom else None
+        loaded = source is None or not source.isNull()
+        self.tip_preview.setVisible(custom and loaded)
         self.tip_status.setVisible(custom)
-        self.tip_status.setText("笔尖已载入，可在右侧试画。" if loaded else "请导入一张图片作为笔尖。")
+        if custom and loaded:
+            name = self._tip_names.get(b.kind, CUSTOM_TIPS[b.kind])
+            hint = ("随前景色上色" if b.kind == "custom_shape" else "保留原色和背景")
+            stamp = stamp_image(b.tip_png, self.color.rgba() if b.kind == "custom_shape" else None)
+            thumbnail = stamp.scaled(QSize(34, 34), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.tip_preview.setPixmap(QPixmap.fromImage(thumbnail))
+            self.tip_status.setText(f"{name} · {source.width()} × {source.height()} px\n{hint}")
+        elif custom:
+            self.tip_status.setText(f"请导入{CUSTOM_TIPS[b.kind]}使用的图片。")
         self.save_button.setEnabled(loaded and bool(self.name_edit.text().strip()))
         if hasattr(self, "apply_button"):
             self.apply_button.setEnabled(loaded)
@@ -384,12 +417,21 @@ class BrushStudio(QDialog):
         if not path:
             return
         try:
-            self.draft.tip_png = import_tip(path, kind)
-        except ValueError as exc:
+            tip = import_tip(path, kind)
+            if read_tip(tip).isNull():
+                raise ValueError("无法载入处理后的笔尖图片")
+        except (ValueError, OSError) as exc:
             dialogs.tell(self, "无法导入笔尖", str(exc), kind="warning")
             return
+        self._tip_sources[kind] = tip
+        self._tip_names[kind] = Path(path).name
+        self.draft.tip_png = tip
         self.draft.kind = kind
         self.draft.spacing = .9 if kind == "custom_stamp" else .08
+        self._tip_spacing[kind] = self.draft.spacing
+        if kind == "custom_stamp":
+            self.draft.mode = "paint"
+        self.pad.clear()
         self.sync_controls()
         self.render_sample()
 
@@ -397,6 +439,16 @@ class BrushStudio(QDialog):
         if value is None:
             return
         setattr(self.draft, field, value)
+        if field == "kind":
+            self.draft.tip_png = self._tip_sources.get(value, "")
+            if value in self._tip_spacing:
+                self.draft.spacing = self._tip_spacing[value]
+            if value == "custom_stamp":
+                self.draft.mode = "paint"
+                self.pad.clear()
+            self.sync_controls()
+        if field == "spacing" and self.draft.kind in CUSTOM_TIPS:
+            self._tip_spacing[self.draft.kind] = value
         if field == "mode":
             self.pad.clear()
         if field == "grain_type" and self.draft.grain == 0:
@@ -408,6 +460,10 @@ class BrushStudio(QDialog):
     def reset(self):
         mode_changed = self.base.mode != self.draft.mode
         self.draft.apply_from(self.base)
+        if self.base.kind in CUSTOM_TIPS:
+            self._tip_sources[self.base.kind] = self.base.tip_png
+            self._tip_spacing[self.base.kind] = self.base.spacing
+            self._tip_names.pop(self.base.kind, None)
         self.sync_controls()
         if mode_changed:
             self.pad.clear()
@@ -417,6 +473,7 @@ class BrushStudio(QDialog):
         color = QColorDialog.getColor(self.color, self, "试画颜色")
         if color.isValid():
             self.color = color
+            self.update_availability()
             self.render_sample()
 
     def render_sample(self):

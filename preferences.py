@@ -9,7 +9,7 @@ from color_picker import PICKER_STYLES
 from PySide6.QtGui import QKeySequence
 
 APP_NAME = "U Draw"
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.6.0"
 DEFAULT_UNDO_LIMIT = 60
 MAX_UNDO_LIMIT = 500
 DEFAULT_AUTOSAVE_MINUTES = 5

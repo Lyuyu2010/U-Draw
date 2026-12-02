@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QSettings
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QTabWidget
+from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox
 
 import autosave
 import brushes
@@ -64,11 +64,11 @@ with TemporaryDirectory() as directory:
     old.setValue("files/project_backups", 6)
     assert preferences.Preferences().project_history_enabled
     dialog = SettingsDialog(prefs)
-    tabs = dialog.findChild(QTabWidget)
-    assert [tabs.tabText(i) for i in range(tabs.count())] == [
+    navigation = dialog.navigation
+    assert [navigation.item(i).text() for i in range(navigation.count())] == [
         "外观", "工具栏", "快捷键", "保存", "撤销", "性能"]
-    assert dialog.autosave.parentWidget() is tabs.widget(3)
-    assert dialog.undo_limit.parentWidget() is tabs.widget(4)
+    assert dialog.autosave.parentWidget() is dialog.pages.widget(3)
+    assert dialog.undo_limit.parentWidget() is dialog.pages.widget(4)
     buttons = dialog.findChild(QDialogButtonBox).buttons()
     assert len(buttons) == 2 and buttons[0].size() == buttons[1].size()
     assert not dialog.autosave_minutes.isEnabled() and not dialog.project_history.isChecked()

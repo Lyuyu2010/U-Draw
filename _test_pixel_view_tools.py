@@ -183,7 +183,8 @@ canvas.set_zoom(6)
 assert canvas._smooth_view()
 canvas.set_zoom(100)
 assert canvas.zoom == 64
-assert not win.preset_bar.isHidden() and not win.brush_panel.isHidden()
+assert not win.preset_bar.isHidden() and win.inspector_tabs.isTabVisible(
+    win.inspector_pages.indexOf(win.brush_panel))
 print("OK consistent higher-resolution fit and increased zoom limit")
 
 d = Document(260, 160, QColor("transparent"))

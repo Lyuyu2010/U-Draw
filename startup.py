@@ -13,7 +13,7 @@ import dialogs
 import theme
 from icons import icon as draw_icon
 from preferences import APP_NAME, APP_VERSION, Preferences, recent_projects, remember_project
-from project_format import PROJECT_FILTER, PROJECT_SUFFIXES
+from project_format import LEGACY_ANIMATION_NOTICE, PROJECT_FILTER, PROJECT_SUFFIXES
 from settings_dialog import SettingsDialog
 _IMAGE_FILTER = "图片 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff *.gif)"
 
@@ -278,7 +278,10 @@ class StartWindow(QWidget):
             dialogs.tell(self, "恢复失败", f"无法读取自动保存的副本：\n{error}", kind="warning")
             self._refresh_recents()
             return
-        self.show_editor(doc)
+        editor = self.show_editor(doc)
+        if getattr(doc, "legacy_animation_source", None):
+            editor.hint.setText(LEGACY_ANIMATION_NOTICE)
+            dialogs.tell(editor, "恢复说明", LEGACY_ANIMATION_NOTICE)
 
     def _open_recent(self, filename):
         if not self.open_project_file(filename):
@@ -356,7 +359,7 @@ class StartWindow(QWidget):
         editor = self.show_editor(doc)
         if notice:
             editor.hint.setText(notice)
-            dialogs.tell(editor, "PSD 导入说明", notice)
+            dialogs.tell(editor, "导入说明", notice)
         return True
 
     def pick_image(self):

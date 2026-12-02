@@ -37,7 +37,13 @@ def import_tip(path, kind):
             alpha[:] = (255 - values @ np.array([.299, .587, .114], dtype=np.float32) + .5).astype(np.uint8)
         pixels[..., :3] = 255
     if not alpha.any():
-        raise ValueError("这张图片没有可用的笔尖像素")
+        raise ValueError("图片没有可见的笔尖。自定义形状可用透明底 PNG，或白底深色图案。")
+    rows = np.flatnonzero(alpha.any(axis=1))
+    cols = np.flatnonzero(alpha.any(axis=0))
+    # A large transparent margin otherwise consumes most of the brush diameter.
+    left, right = int(cols[0]), int(cols[-1])
+    top, bottom = int(rows[0]), int(rows[-1])
+    rgba = rgba.copy(left, top, right - left + 1, bottom - top + 1)
     buffer = QBuffer()
     if not buffer.open(QIODevice.WriteOnly) or not rgba.save(buffer, "PNG"):
         raise ValueError("无法保存笔尖图片")

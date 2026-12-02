@@ -1217,6 +1217,23 @@ class Stroke:
         sp_px = max(0.4, brush.stamp_spacing(1.0))
         max_step = max(1, int((0.12 * max(1.0, brush.size)) / sp_px))
         self._dab_step = max(1, min(12, int(math.ceil(target / a0)), max_step))
+        self._round_stamp = (brush.kind in ("round", "airbrush") and brush.roundness >= .995
+                             and brush.roundness_jitter <= .001)
+        # Near-solid tips already overlap heavily. On a large canvas, use the
+        # existing flow-normalized dab stride to avoid redrawing the same pixels.
+        # Leave textured, scattered and directional tips on their original sampling.
+        cover = brush.cover_ratio(1.0)
+        self._dense_tip = (large_canvas and brush.size >= 24 and brush.hardness >= .90 and brush.flow >= .8
+                and cover <= .06 and (cover > .01 or brush.flow == 1 and not brush.pressure_opacity)
+                and (self._round_stamp or brush.kind == "marker" and brush.roundness >= .75)
+                and brush.scatter_count == 1
+                and not any((brush.grain, brush.wet, brush.scatter, brush.spread,
+                             brush.size_jitter, brush.angle_follow, brush.angle_jitter,
+                             brush.roundness_jitter, brush.flow_jitter, brush.hue_jitter,
+                             brush.sat_jitter, brush.val_jitter, brush.taper)))
+        if self._dense_tip:
+            self._dab_step = max(self._dab_step, min(8, int(0.10 / cover)))
+        self._raster_dabs = {}
         self._dab_i = 0
         self._anchor = None         # 中点样条的起点
         self._stab = None           # 平滑位置
@@ -1247,6 +1264,8 @@ class Stroke:
         spacing = self.brush.stamp_spacing(pressure)
         if self._swept_block:
             spacing = max(spacing, min(8., self.brush.diameter(pressure) * .10))
+        if self._dense_tip:
+            spacing *= self._dab_step
         return spacing
 
     def _paint_swept_blocks(self, target, points):
@@ -1375,16 +1394,16 @@ class Stroke:
                     self._path_pos = QPointF(pos)
                     self._dab_i += 1
                     # 低流量隔点时仍画第一个笔点。
-                    if self._dab_step > 1 and (self._dab_i - 1) % self._dab_step:
+                    if not self._dense_tip and self._dab_step > 1 and (self._dab_i - 1) % self._dab_step:
                         continue
                     self._dab(target, pos, pr)
         finally:
             target.end()
         self._pending = self._pending.united(box)
 
-    def _dab_targets(self, target, x, y, diameter):
+    def _dab_targets(self, target, x, y, diameter, *, circular=False):
         if isinstance(target, TiledStrokeBuffer):
-            pad = diameter * math.sqrt(0.5) + 4
+            pad = diameter * 0.5 + 2 if circular else diameter * math.sqrt(0.5) + 4
             for tx, ty, angle, flip in symmetry_targets(self.sym, x, y):
                 bounds = QRectF(tx - pad, ty - pad, 2 * pad, 2 * pad).toAlignedRect()
                 for painter in target.painters(bounds):
@@ -1392,6 +1411,40 @@ class Stroke:
         else:
             for tx, ty, angle, flip in symmetry_targets(self.sym, x, y):
                 yield target, tx, ty, angle, flip
+
+    def _draw_dense_stamp(self, buffer, stamp, x, y, diameter, angle, roundness, opacity):
+        """Reuse a 16-bit stamp rasterized at the nearest half-pixel phase."""
+        size = round(diameter * 2) / 2
+        extent = math.ceil(size * (0.5 if self._round_stamp else math.sqrt(0.5))) + 2
+        source = QRectF(stamp.rect())
+        # The regular round and marker cache variants all render the same tip.
+        for tx, ty, rotation, flip in symmetry_targets(self.sym, x, y):
+            ix, fx = divmod(round(tx * 2), 2)
+            iy, fy = divmod(round(ty * 2), 2)
+            pose = (0.0, 0) if self._round_stamp else (rotation, flip)
+            key = size, stamp.width(), fx, fy, pose
+            image = self._raster_dabs.get(key)
+            if image is None:
+                side = extent * 2 + 1
+                image = QImage(side, side, FORMAT_BUF)
+                image.fill(Qt.transparent)
+                painter = QPainter(image)
+                painter.setRenderHint(QPainter.SmoothPixmapTransform)
+                painter.translate(extent + fx * 0.5, extent + fy * 0.5)
+                painter.rotate(pose[0])
+                painter.scale(-1 if pose[1] & 1 else 1, -1 if pose[1] & 2 else 1)
+                if not self._round_stamp:
+                    painter.rotate(angle)
+                    painter.scale(1, roundness)
+                painter.drawImage(QRectF(-size * 0.5, -size * 0.5, size, size), stamp, source)
+                painter.end()
+                if len(self._raster_dabs) >= 144:
+                    self._raster_dabs.pop(next(iter(self._raster_dabs)))
+                self._raster_dabs[key] = image
+            bounds = QRect(ix - extent, iy - extent, image.width(), image.height())
+            for painter in buffer.painters(bounds):
+                painter.setOpacity(opacity)
+                painter.drawImage(bounds.topLeft(), image)
 
     def _dab(self, target, pos: QPointF, pressure: float):
         b = self.brush
@@ -1545,6 +1598,18 @@ class Stroke:
                 stamps = STAMPS.get(bucket, b.hardness, color, b.grain,
                                     b.grain_scale, b.kind)
                 stamp = stamps[random.randrange(len(stamps))]
+            if self._dense_tip and 18 <= dd <= 112:
+                self._draw_dense_stamp(target, stamp, px, py, dd, ang, rnd, a)
+                continue
+            if self._round_stamp and not color_tip:
+                # A circular tip needs no symmetry rotation or painter transform.
+                # Draw it in document coordinates and visit only the tiles it covers.
+                half = dd * 0.5
+                source = QRectF(stamp.rect())
+                for p, tx, ty, _da, _flip in self._dab_targets(target, px, py, dd, circular=True):
+                    p.setOpacity(a)
+                    p.drawImage(QRectF(tx - half, ty - half, dd, dd), stamp, source)
+                continue
             # 变换顺序是世界旋转 × 世界镜像 × 笔尖旋转 × 圆度。
             # 不用“任意翻转都取负角”的近似，双轴翻转也能正确处理非对称笔尖。
             for p, tx, ty, dda, flip in self._dab_targets(target, px, py, dd):
@@ -5131,50 +5196,51 @@ def _feather_py(img, mark, w, h, minx, miny, maxx, maxy,
 
 
 # ---------------------------------------------------------------- 文件
-def project_snapshot(doc: Document, *, recovery=False):
-    """Capture metadata and share read-only Qt image storage with a writer."""
+def _layer_snapshot(layers, groups, texts, active, prefix, images):
     manifest = {
-        "format": "photocraft-draw",
-        "version": 1,
-        "width": doc.w,
-        "height": doc.h,
-        "pixel_art": doc.pixel_art,
-        "ppi": int(getattr(doc, "ppi", 300)),
-        "active": doc.active,
+        "active": active,
         "groups": {gid: {"name": g.name, "visible": g.visible, "locked": g.locked,
                          "expanded": g.expanded, "opacity": g.opacity}
-                   for gid, g in doc.groups.items()},
+                   for gid, g in groups.items()},
         "layers": [{"name": l.name, "visible": l.visible, "opacity": l.opacity,
-                    "locked": l.locked,
+                    "locked": l.locked, "has_content": l.has_content,
                     "blend": l.blend, "group": l.group,
                     "is_bg": bool(getattr(l, "is_bg", False)),
-                    "file": f"layers/{i}.png",
+                    "file": f"{prefix}/{i}.png",
                     # 画布外那部分（自由变换 / 移动留下的大图）也一起存，
                     # 否则存盘再打开，缩回去时外面就没了
-                    "off": f"layers/{i}_off.png" if l.off is not None else None,
+                    "off": f"{prefix}/{i}_off.png" if l.off is not None else None,
                     "off_x": int(l.off_pos.x()), "off_y": int(l.off_pos.y())}
-                   for i, l in enumerate(doc.layers)],
+                   for i, l in enumerate(layers)],
         # 文字是「活」对象，只存参数不存像素
-        "texts": doc.texts_dict(),
+        "texts": [item.to_dict() for item in texts],
     }
-    if recovery:
-        manifest["recovery"] = {"title": doc.title}
-    images = []
-    for i, layer in enumerate(doc.layers):
+    for i, layer in enumerate(layers):
         meta = manifest["layers"][i]
         images.append((meta["file"], QImage(layer.image)))
         if layer.off is not None:
             images.append((meta["off"], QImage(layer.off)))
         if layer.mask is not None:
             mask = layer.mask
-            meta["mask"] = f"layers/{i}_mask.png"
+            meta["mask"] = f"{prefix}/{i}_mask.png"
             meta["mask_enabled"] = mask.visible
             images.append((meta["mask"], QImage(mask.image)))
             if mask.off is not None:
-                meta["mask_off"] = f"layers/{i}_mask_off.png"
+                meta["mask_off"] = f"{prefix}/{i}_mask_off.png"
                 meta["mask_off_x"] = mask.off_pos.x()
                 meta["mask_off_y"] = mask.off_pos.y()
                 images.append((meta["mask_off"], QImage(mask.off)))
+    return manifest
+
+
+def project_snapshot(doc: Document, *, recovery=False):
+    """Capture metadata and share read-only Qt image storage with a writer."""
+    images = []
+    manifest = _layer_snapshot(doc.layers, doc.groups, doc.texts, doc.active, "layers", images)
+    manifest.update(format="photocraft-draw", version=1, width=doc.w, height=doc.h,
+                    pixel_art=doc.pixel_art, ppi=doc.ppi)
+    if recovery:
+        manifest["recovery"] = {"title": doc.title}
     return json.dumps(manifest, ensure_ascii=False), images
 
 
@@ -5186,6 +5252,9 @@ def discard_project_history(doc):
 
 def save_project(doc: Document, path: str, *, preserve_previous=False):
     path = os.path.abspath(path)
+    source = getattr(doc, "legacy_animation_source", None)
+    if source is not None and os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(source)):
+        raise OSError("这份画布是从旧动画提取的当前帧，请另存为新的文件名。")
     same_path = doc.path is not None and os.path.normcase(doc.path) == os.path.normcase(path)
     keep_old = (preserve_previous and (doc.modified or not same_path)
                 and (not same_path or doc.project_history is None))
@@ -5225,6 +5294,57 @@ def _read_project_png(data):
     return image
 
 
+def _read_layer_snapshot(z, manifest, width, height):
+    layers, groups = [], {}
+    for meta in manifest["layers"]:
+        layer = Layer(meta["name"], width, height,
+                      image=_read_project_png(z.read(meta["file"])))
+        layer.visible = meta.get("visible", True)
+        layer.has_content = bool(meta.get("has_content", True))
+        layer.opacity = float(meta.get("opacity", 1.0))
+        blend = meta.get("blend", "正常")
+        layer.blend = blend if isinstance(blend, str) and blend in BLEND_MODES else "正常"
+        layer.group = meta.get("group", "")
+        # 老版本没有 is_bg：把最底下那张（或名字还叫「背景」的那张）认成背景层。
+        layer.is_bg = bool(meta.get("is_bg", len(layers) == 0))
+        layer.locked = bool(meta.get("locked", layer.is_bg and "已锁定" in layer.name))
+        off_file = meta.get("off")
+        if off_file:
+            try:
+                layer.off = _read_project_png(z.read(off_file))
+                layer.off_pos = QPoint(int(meta.get("off_x", 0)),
+                                       int(meta.get("off_y", 0)))
+            except KeyError:
+                pass
+        if meta.get("mask"):
+            image = _read_project_png(z.read(meta["mask"]))
+            if image.size() != layer.image.size():
+                raise ValueError("图层蒙版大小与画布不符")
+            mask = Layer("图层蒙版", width, height, image=image)
+            mask.visible = bool(meta.get("mask_enabled", True))
+            if meta.get("mask_off"):
+                mask.off = _read_project_png(z.read(meta["mask_off"]))
+                mask.off_pos = QPoint(int(meta.get("mask_off_x", 0)), int(meta.get("mask_off_y", 0)))
+            layer.mask = mask
+        layers.append(layer)
+    for gid, g in (manifest.get("groups") or {}).items():
+        grp = LayerGroup(g.get("name", gid))
+        grp.visible = g.get("visible", True)
+        grp.locked = g.get("locked", False)
+        grp.expanded = g.get("expanded", True)
+        grp.opacity = float(g.get("opacity", 1.0))
+        groups[gid] = grp
+    texts = [TextItem.from_dict(d) for d in (manifest.get("texts") or [])]
+    if not layers:
+        layers = [Layer("背景", width, height, QColor(255, 255, 255, 255))]
+        layers[0].is_bg = True
+    active = max(0, min(int(manifest.get("active", len(layers) - 1)), len(layers) - 1))
+    group_seq = max((int(gid[1:]) for gid in groups if gid.startswith("g") and gid[1:].isdigit()),
+                    default=0)
+    return dict(layers=layers, groups=groups, texts=texts, active=active, _gseq=group_seq,
+                selection=None, selection_layer=None, undo_stack=[], redo_stack=[])
+
+
 def load_project(path: str) -> Document:
     path = os.path.abspath(path)
     version = file_version(path)
@@ -5233,56 +5353,20 @@ def load_project(path: str) -> Document:
         doc = Document(manifest["width"], manifest["height"],
                        ppi=int(manifest.get("ppi", 300)),
                        pixel_art=manifest.get("pixel_art", False) is True)
-        doc.layers = []
-        for meta in manifest["layers"]:
-            layer = Layer(meta["name"], doc.w, doc.h,
-                          image=_read_project_png(z.read(meta["file"])))
-            layer.visible = meta.get("visible", True)
-            layer.has_content = True
-            layer.opacity = float(meta.get("opacity", 1.0))
-            blend = meta.get("blend", "正常")
-            layer.blend = blend if isinstance(blend, str) and blend in BLEND_MODES else "正常"
-            layer.group = meta.get("group", "")
-            # 老版本没有 is_bg：把最底下那张（或名字还叫「背景」的那张）认成背景层。
-            layer.is_bg = bool(meta.get("is_bg", len(doc.layers) == 0))
-            layer.locked = bool(meta.get("locked", layer.is_bg and "已锁定" in layer.name))
-            off_file = meta.get("off")
-            if off_file:
-                try:
-                    layer.off = _read_project_png(z.read(off_file))
-                    layer.off_pos = QPoint(int(meta.get("off_x", 0)),
-                                           int(meta.get("off_y", 0)))
-                except KeyError:
-                    pass
-            if meta.get("mask"):
-                image = _read_project_png(z.read(meta["mask"]))
-                if image.size() != layer.image.size():
-                    raise ValueError("图层蒙版大小与画布不符")
-                mask = Layer("图层蒙版", doc.w, doc.h, image=image)
-                mask.visible = bool(meta.get("mask_enabled", True))
-                if meta.get("mask_off"):
-                    mask.off = _read_project_png(z.read(meta["mask_off"]))
-                    mask.off_pos = QPoint(int(meta.get("mask_off_x", 0)), int(meta.get("mask_off_y", 0)))
-                layer.mask = mask
-            doc.layers.append(layer)
-    for gid, g in (manifest.get("groups") or {}).items():
-        grp = LayerGroup(g.get("name", gid))
-        grp.visible = g.get("visible", True)
-        grp.locked = g.get("locked", False)
-        grp.expanded = g.get("expanded", True)
-        grp.opacity = float(g.get("opacity", 1.0))
-        doc.groups[gid] = grp
-    doc.texts = [TextItem.from_dict(d) for d in (manifest.get("texts") or [])]
-    if not doc.layers:
-        doc.layers = [Layer("背景", doc.w, doc.h, QColor(255, 255, 255, 255))]
-        doc.layers[0].is_bg = True
-    doc.active = min(manifest.get("active", len(doc.layers) - 1), len(doc.layers) - 1)
+        for key, value in _read_layer_snapshot(z, manifest, doc.w, doc.h).items():
+            setattr(doc, key, value)
+        animation_source = manifest.get("animation") is not None
     archived = is_history_backup(path)
-    doc.path = None if archived else path
-    doc.file_version = None if archived else version
     doc.title = os.path.basename(path)
-    if archived:
+    if animation_source:
+        doc.legacy_animation_source = path
+        doc.imported_from = path
+        doc.title = f"{os.path.splitext(doc.title)[0]} - 当前帧"
+    elif archived:
         doc.title = f"备份 · {doc.title}"
+    else:
+        doc.path = path
+        doc.file_version = version
     doc.modified = False
     doc.recompose()
     return doc

@@ -11,9 +11,9 @@ try:
 except Exception:            # 非 Windows 环境没有，功能自动降级
     ctypes = None
 
-from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt,
+from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt,
                             QTimer, Signal)
-from PySide6.QtGui import (QAction, QColor, QCursor, QFont,
+from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QIntValidator,
                            QGuiApplication,
                            QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDial
                                QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QPlainTextEdit, QPushButton,
-                               QSpinBox, QSplitter, QStatusBar, QStyle, QStyleOptionComboBox,
-                               QTextEdit, QToolButton, QVBoxLayout,
+                               QSpinBox, QSplitter, QStackedWidget, QStatusBar, QStyle,
+                               QStyleOptionComboBox, QTabBar,
+                               QTextEdit, QToolButton, QVBoxLayout, QWidgetAction,
                                QWidget)
 
 import dialogs
@@ -34,6 +35,7 @@ import psd_export
 from about_dialogs import AboutDialog, SponsorDialog
 from autosave import autosave_service
 from canvas import Canvas, load_image_file
+from export_progress import run_export
 from retouch_tools import LIQUIFY_MODES, LOCAL_RETOUCH_TOOLS, RETOUCH_TOOLS
 from core import (CANVAS_SIZE_LIMITS, EXPORT_MAX_SIDE, MAX_LAYERS, SPRAY_KINDS, STAMP_KINDS,
                   SYM_MODES, SYM_NAMES, UHD_8K,
@@ -42,7 +44,7 @@ from core import (CANVAS_SIZE_LIMITS, EXPORT_MAX_SIDE, MAX_LAYERS, SPRAY_KINDS, 
                   export_layer_png,
                   image_has_content, ink_bounds, open_image_as_document, save_project,
                   trim_history)
-from panels import (BrushPanel, ColorPanel, LayersPanel, NoWheelCombo, NoWheelSlider, PresetBar,
+from panels import (BrushPanel, ColorPanel, LabeledSlider, LayersPanel, NoWheelCombo, NoWheelSlider, PresetBar,
                     RecentStore, RecentSwatches, SymmetryPanel)
 from reference_window import ReferenceWindow
 from tab_strip import DocStrip  # noqa: F401  （测试与外部脚本按 main_window.DocStrip 取）
@@ -507,7 +509,7 @@ class _OptionSlider(NoWheelSlider):
     def __init__(self, width):
         super().__init__()
         self._preferred_width = width
-        self.setMinimumWidth(36)
+        self.setMinimumWidth(18)
         self.setMaximumWidth(width)
         self.setFixedHeight(16)
 
@@ -680,13 +682,15 @@ class NewDocDialog(QDialog):
         lay.addWidget(btns)
 
         self._pixel_mode = None
+        self._mode_index = None
         self._dimensions = {}
         self.mode.currentIndexChanged.connect(self._set_mode)
         self._set_mode(0)
 
     def _set_mode(self, index):
-        if self._pixel_mode is not None:
-            self._dimensions[self._pixel_mode] = (self.w.value(), self.h.value())
+        if self._mode_index is not None:
+            self._dimensions[self._mode_index] = (self.w.value(), self.h.value())
+        self._mode_index = index
         pixel_mode = index == 1
         self._pixel_mode = pixel_mode
         lo, hi = CANVAS_SIZE_LIMITS[pixel_mode]
@@ -694,7 +698,7 @@ class NewDocDialog(QDialog):
             box.setRange(lo, hi)
         self.size_limits.setText(f"宽、高各 {lo:,}–{hi:,} 像素")
         presets = self.PIXEL_PRESETS if pixel_mode else self.PRESETS
-        width, height = self._dimensions.get(pixel_mode, presets[0][1:3])
+        width, height = self._dimensions.get(index, presets[0][1:3])
         selected = None
         for i, tile in enumerate(self.tiles):
             tile.setVisible(i < len(presets))
@@ -727,7 +731,6 @@ class NewDocDialog(QDialog):
         bg = QColor(255, 255, 255, 255) if self.bg.currentIndex() == 0 else QColor(0, 0, 0, 0)
         name = (self.name.text() or "").strip() or "未命名"
         return self.w.value(), self.h.value(), bg, name, self._pixel_mode
-
 
 class MainWindow(QWidget):
     # 从标签拖出来的独立窗口：不参与「记住窗口大小 / 布局」那套设置
@@ -799,6 +802,7 @@ class MainWindow(QWidget):
         self._set_pixel_workspace(self.doc.pixel_art)
         if self.doc.pixel_art and self.current_tool in PIXEL_HIDDEN_TOOLS:
             self.rail.select("brush")
+        self._sync_stroke_controls()
         self.apply_preferences(self.preferences)
         QApplication.instance().installEventFilter(self)
         self._bind_layout_save()
@@ -860,7 +864,7 @@ class MainWindow(QWidget):
         self.options_inner = QWidget()
         self.options_layout = QHBoxLayout(self.options_inner)
         self.options_layout.setContentsMargins(10, 0, 10, 0)
-        self.options_layout.setSpacing(10)
+        self.options_layout.setSpacing(5)
         bar_lay.addStretch(1)                       # 拖高以后内容仍然居中
         # 选项和右侧常驻按钮必须同处**一行**：bar_lay 是 QVBoxLayout，
         # 直接把按钮 addWidget 进来会掉到第二行去（第一版就这么翻的车）。
@@ -928,22 +932,55 @@ class MainWindow(QWidget):
         # 一律带 parent 建：无父控件的面板在构造期间只要有子控件调了 show()，
         # 就会自己变成一个独立小窗口闪一下（启动时那个 215×193 的小窗就是这么来的）。
         self.color_panel = ColorPanel(self)
-        self.sym_panel = SymmetryPanel(self.canvas.symmetry, self)
-        # 对称默认展开：画笔已经搬到画布下面，右栏放得下，展开着才看得见这个功能
-        self.sym_panel.set_collapsed(False)
+        self.sym_menu = QMenu(self)
+        self.sym_panel = SymmetryPanel(self.canvas.symmetry, self.sym_menu)
+        self.sym_panel.setFixedWidth(274)
+        self.sym_panel.chev.hide()
+        sym_action = QWidgetAction(self.sym_menu)
+        sym_action.setDefaultWidget(self.sym_panel)
+        self.sym_menu.addAction(sym_action)
         self.layers_panel = LayersPanel(self)
 
-        # 右栏：颜色 · 对称 · 图层 一条竖排（三段都能拖，各自内部滚动）
+        inspector = QWidget()
+        il = QVBoxLayout(inspector)
+        il.setContentsMargins(0, 0, 0, 0)
+        il.setSpacing(0)
+        self.stroke_controls = self._build_stroke_controls()
+        self.inspector_tabs = QTabBar()
+        self.inspector_tabs.setAccessibleName("工作区面板")
+        self.inspector_tabs.setExpanding(True)
+        self.inspector_tabs.setDrawBase(False)
+        bind_style(self.inspector_tabs, lambda: (
+            f"QTabBar {{ background: {C.TAB_STRIP}; }}"
+            f"QTabBar::tab {{ color: {C.TEXT_DIM}; font-size: 12px; min-height: 28px;"
+            "padding: 0 8px; border-bottom: 2px solid transparent; }"
+            f"QTabBar::tab:selected {{ color: {C.TEXT}; border-bottom-color: {C.ACCENT}; }}"
+            f"QTabBar::tab:hover {{ background: {C.HOVER}; }}"
+        ))
+        pages = self.inspector_pages = QStackedWidget()
+        for label, panel in (("颜色", self.color_panel), ("工具参数", self.brush_panel)):
+            self.inspector_tabs.addTab(label)
+            self.inspector_tabs.setTabToolTip(pages.count(), label)
+            panel.title_label.hide()
+            panel.chev.hide()
+            # Some panels have contextual commands in their header.
+            if panel is self.color_panel:
+                panel.head_layout.parentWidget().hide()
+            pages.addWidget(panel)
+        self.inspector_tabs.currentChanged.connect(pages.setCurrentIndex)
+        il.addWidget(self.inspector_tabs)
+        il.addWidget(pages, 1)
+        il.addWidget(self.stroke_controls)
+
+        # Keep layers visible while looking at other tool settings.
         self.dock_split = QSplitter(Qt.Vertical)
         self.dock_split.setChildrenCollapsible(False)
         self.dock_split.setHandleWidth(4)
-        for w in (self.color_panel, self.sym_panel, self.brush_panel, self.layers_panel):
-            self.dock_split.addWidget(w)
+        self.dock_split.addWidget(inspector)
+        self.dock_split.addWidget(self.layers_panel)
         self.dock_split.setStretchFactor(0, 0)
-        self.dock_split.setStretchFactor(1, 0)
-        self.dock_split.setStretchFactor(2, 0)
-        self.dock_split.setStretchFactor(3, 1)       # 多出来的高度给图层
-        self.dock_split.setSizes([300, 128, 155, 190])
+        self.dock_split.setStretchFactor(1, 1)
+        self.dock_split.setSizes([310, 280])
         self.brush_panel.setMinimumHeight(150)
         self.layers_panel.setMinimumHeight(167)
         dl.addWidget(self.dock_split)
@@ -1053,7 +1090,7 @@ class MainWindow(QWidget):
 
     # 右侧面板改版后，旧的分栏比例会把画笔面板压得太窄，这里只在版本一致时恢复
     # v11：预设区去掉了分类标签、末尾多了「新建画笔」格子，旧比例会把格子挤成一条缝
-    LAYOUT_VERSION = 12
+    LAYOUT_VERSION = 13
     PRESET_HEIGHT_VERSION = 2
 
     SPLIT_KEYS = ("main_split", "dock_split", "left_split", "top_split",
@@ -1066,13 +1103,13 @@ class MainWindow(QWidget):
         if sp is self.dock_split:
             available = sp.height() - sp.handleWidth() * (sp.count() - 1)
             color = self.color_panel.preferred_height(available)
-            symmetry = self.sym_panel.minimumHeight()
-            brush = self.brush_panel.default_height()
-            layers = max(167, available - color - symmetry - brush)
-            return [color, symmetry, brush, layers]
+            shortcuts = 0 if self.stroke_controls.isHidden() else self.stroke_controls.sizeHint().height()
+            inspector = max(230, color + self.inspector_tabs.sizeHint().height() + shortcuts)
+            return [inspector, max(167, available - inspector)]
         if sp is self.canvas_split:
             total = sp.height() - sp.handleWidth()
-            brushes = min(PresetBar.DEFAULT_HEIGHT, max(122, round(total * .23)))
+            brushes = (25 if self.preset_bar._collapsed else
+                       min(PresetBar.DEFAULT_HEIGHT, max(122, round(total * .23))))
             return [max(240, total - brushes), brushes]
         if sp is self.left_split:
             return [42, 1200]
@@ -1103,11 +1140,9 @@ class MainWindow(QWidget):
             self.preset_bar._hint_h = expanded
             self.preset_bar._hint_real = True
         # 折叠状态要先恢复：它会改分栏高度，晚于 setSizes 就会把比例冲掉
-        for key, sec in (("color", self.color_panel), ("sym", self.sym_panel),
-                         ("brush", self.brush_panel), ("presets", self.preset_bar)):
-            val = st.value("window/collapsed_" + key)
-            if val is not None:
-                sec.set_collapsed(str(val).lower() in ("true", "1"))
+        val = st.value("window/collapsed_presets")
+        if val is not None:
+            self.preset_bar.set_collapsed(str(val).lower() in ("true", "1"))
         for key in self.SPLIT_KEYS:
             if key == "canvas_split" and not restore_preset_size:
                 continue
@@ -1126,9 +1161,7 @@ class MainWindow(QWidget):
             if sp is not None:
                 normal = self._normal_split_states or {}
                 st.setValue("window/" + key, normal[key] if key in normal else sp.saveState())
-        for key, sec in (("color", self.color_panel), ("sym", self.sym_panel),
-                         ("brush", self.brush_panel), ("presets", self.preset_bar)):
-            st.setValue("window/collapsed_" + key, bool(sec._collapsed))
+        st.setValue("window/collapsed_presets", self.preset_bar._collapsed)
         presets_h = (self.preset_bar._hint_h if self.preset_bar._collapsed or self.preset_bar.isHidden()
                      else self.preset_bar.height())
         st.setValue("window/presets_expanded_height", presets_h)
@@ -1478,8 +1511,8 @@ class MainWindow(QWidget):
         m_help.addSeparator()
         m_help.addAction(a_about)
 
-        for m in (m_file, m_edit, m_sel, m_layer, m_view, m_filter, m_help):
-            self.menu_holder.addWidget(self._menu_button(m))
+        for menu in (m_file, m_edit, m_sel, m_layer, m_view, m_filter, m_help):
+            self.menu_holder.addWidget(self._menu_button(menu))
         # 「赞助」不是下拉菜单，点一下就开：入口要显眼，但不该占用户两下手
         self.support_btn = self._menu_button(None, "赞助", self.show_sponsor)
         self.menu_holder.addWidget(self.support_btn)
@@ -1571,6 +1604,8 @@ class MainWindow(QWidget):
         # 选项栏重建后旧控件就没了，引用必须一起清掉，否则 _sync_sym_bar 会摸到野指针
         self.sym_combo = None
         self.sym_lbl = None
+        self.sym_count_controls = None
+        self.sym_count_field = None
         self._screen_dot_slider = None
         self._multi_draw_check = None
         # 滤镜预览期间，选项栏整个换成滤镜控件（滑杆 + 应用 / 取消）
@@ -1988,22 +2023,20 @@ class MainWindow(QWidget):
         """
         # 「对称」两个字做成可点的小按钮：既是标签，也是「展开面板」的入口
         lbl = QToolButton()
-        lbl.setText("对称")
+        lbl.setText("对称设置")
         lbl.setIcon(icons.icon("symmetry", C.TEXT_DIM, 13))
         lbl.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         lbl.setFixedHeight(24)
         lbl.setCursor(Qt.PointingHandCursor)
-        lbl.setToolTip("对称绘图：笔迹同时落在所有镜像位置上\n点这里展开右侧「对称」面板")
+        lbl.setToolTip("对称绘图 · 点击调整模式、份数与轴心")
         lbl.clicked.connect(self.open_sym_panel)
         self.sym_lbl = lbl
         self.options_layout.addWidget(lbl)
 
-        combo = NoWheelCombo()
+        combo = CanvasOptionCombo("对称模式")
         combo.setFixedHeight(24)
-        combo.setMinimumWidth(104)
-        combo.setToolTip("对称绘图：笔迹同时落在所有镜像位置上\n"
-                         "关 / 垂直（左右）/ 水平（上下）/ 四象限 / 径向（绕轴心转一圈）\n"
-                         "份数、轴心在右侧「对称」面板里调（参考线随对称自动显示）")
+        combo.setMinimumWidth(88)
+        combo.setToolTip("对称模式 · 切换到径向后可在右侧调节份数")
         for key in SYM_MODES:
             combo.addItem(SYM_NAMES.get(key, key))
             combo.setItemData(combo.count() - 1, key, Qt.ItemDataRole.UserRole)
@@ -2015,7 +2048,50 @@ class MainWindow(QWidget):
         combo.currentIndexChanged.connect(self._set_sym_mode_from_bar)
         self.sym_combo = combo
         self.options_layout.addWidget(combo)
+        self.sym_count_controls = QWidget()
+        self.sym_count_controls.setObjectName("radialStepper")
+        self.sym_count_controls.setAttribute(Qt.WA_StyledBackground)
+        self.sym_count_controls.setFixedHeight(24)
+        bind_style(self.sym_count_controls, lambda: (
+            f"QWidget#radialStepper {{ background: {C.FIELD};"
+            f" border: 1px solid {C.FIELD_BORDER}; border-radius: 6px; }}"
+            f"QWidget#radialStepper QToolButton {{ background: transparent; color: {C.TEXT_DIM};"
+            " border: none; border-radius: 4px; font-weight: 600; }}"
+            f"QWidget#radialStepper QToolButton:hover {{ background: {C.HOVER}; color: {C.TEXT}; }}"
+            f"QWidget#radialStepper QToolButton:pressed {{ background: {C.PRESSED}; }}"
+            f"QWidget#radialStepper QLineEdit {{ background: transparent; color: {C.TEXT};"
+            " border: none; padding: 0; font-weight: 600; min-height: 0; }"
+            f"QWidget#radialStepper QLineEdit:focus {{ background: {C.HOVER}; border-radius: 3px; }}"))
+        count_layout = QHBoxLayout(self.sym_count_controls)
+        count_layout.setContentsMargins(2, 2, 2, 2)
+        count_layout.setSpacing(0)
+        self.sym_count_field = count = QLineEdit()
+        count.setValidator(QIntValidator(0, 99, count))
+        count.setMaxLength(2)
+        count.setAlignment(Qt.AlignCenter)
+        count.setFixedSize(28, 20)
+        count.setAccessibleName("径向对称份数")
+        count.setToolTip("径向对称份数 · 输入 2 至 24，或用两侧按钮调节")
+        count.editingFinished.connect(self._commit_sym_count)
+        for text, label, delta in (("−", "减少径向对称份数", -1),
+                                    ("+", "增加径向对称份数", 1)):
+            button = QToolButton()
+            button.setText(text)
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+            button.setFixedSize(20, 20)
+            button.clicked.connect(lambda _=False, delta=delta: self.sym_panel._set_count(
+                self.canvas.symmetry.get("count", 6) + delta))
+            count_layout.addWidget(button)
+        count_layout.insertWidget(1, count)
+        self.options_layout.addWidget(self.sym_count_controls)
         self._sync_sym_bar()
+
+    def _commit_sym_count(self):
+        count = self.sym_count_field
+        if count is not None:
+            value = int(count.text()) if count.hasAcceptableInput() else self.canvas.symmetry["count"]
+            self.sym_panel._set_count(value)
 
     def _sync_sym_bar(self):
         """把 canvas.symmetry 的状态刷回选项栏（面板改动 / 切文档时用）。"""
@@ -2030,6 +2106,8 @@ class MainWindow(QWidget):
             f"{C.ACCENT if on else C.TEXT}; border: 1px solid "
             f"{C.ACCENT if on else C.FIELD_BORDER}; border-radius: 3px; "
             f"padding: 1px 6px; font-size: 11px; }}"
+            "QComboBox::drop-down { width: 24px; }"
+            "QComboBox::down-arrow { image: none; width: 0; height: 0; }"
             f"QComboBox QAbstractItemView {{ background: {C.CARD}; color: {C.TEXT}; "
             f"selection-background-color: {C.ACCENT}; outline: none; font-size: 12px; }}"))
         lbl = getattr(self, "sym_lbl", None)
@@ -2040,13 +2118,11 @@ class MainWindow(QWidget):
                 f"color: {C.ACCENT if on else C.TEXT_FAINT}; }}"
                 f"QToolButton:hover {{ color: {C.TEXT}; }}"))
         combo.blockSignals(True)
-        for i, key in enumerate(SYM_MODES):
-            text = SYM_NAMES.get(key, key)
-            if key == "radial":
-                text = f"径向 {count} 份"
-            combo.setItemText(i, text)
         combo.setCurrentIndex(SYM_MODES.index(mode) if mode in SYM_MODES else 0)
         combo.blockSignals(False)
+        if self.sym_count_controls is not None:
+            self.sym_count_controls.setVisible(mode == "radial")
+            self.sym_count_field.setText(str(count))
 
     def _set_sym_mode_from_bar(self, idx):
         combo = getattr(self, "sym_combo", None)
@@ -2062,16 +2138,14 @@ class MainWindow(QWidget):
         if mode == "radial":
             self.hint.setText(
                 f"径向对称：{self.canvas.symmetry.get('count', 6)} 份"
-                "　在右侧「对称」面板里可改份数与轴心位置")
+                "　份数可直接在选项栏调节，轴心在「对称设置」里调节")
 
     def open_sym_panel(self):
-        """把右侧「对称」面板展开并滚到可见。"""
-        self.sym_panel.set_collapsed(False)
-        try:
-            self.dock_split.ensureWidgetVisible(self.sym_panel, 0, 8)
-        except Exception:
-            pass
-        self.hint.setText("右侧「对称」面板：选模式 / 改份数 / 点选轴心（参考线自动显示）")
+        anchor = self.sender()
+        if not isinstance(anchor, QWidget):
+            anchor = self.options_bar
+        self.sym_panel.sync()
+        self.sym_menu.popup(anchor.mapToGlobal(QPoint(0, anchor.height())))
 
     def _opt_slider(self, name, lo, hi, val, suffix, slot, width=120):
         holder = QWidget()
@@ -2080,6 +2154,8 @@ class MainWindow(QWidget):
         lay.setSpacing(6)
         lbl = QLabel(name)
         bind_style(lbl, lambda: (f"color: {C.TEXT_FAINT}; font-size: 11px;"))
+        lbl.ensurePolished()
+        lbl.setMinimumWidth(lbl.sizeHint().width())
         lay.addWidget(lbl)
 
         s = _OptionSlider(width)
@@ -2204,6 +2280,43 @@ class MainWindow(QWidget):
             self.brush_panel.bind(self.canvas.active_brush(), False, TOOL_NAMES[tool], simplified=True)
         else:
             self.brush_panel.bind(self.brush, True, "画笔")
+        self._sync_stroke_controls()
+
+    def _build_stroke_controls(self):
+        controls = QWidget()
+        bind_surface(controls, "CHROME", f"border-top: 1px solid {C.FIELD_BORDER};")
+        layout = QVBoxLayout(controls)
+        layout.setContentsMargins(10, 7, 10, 6)
+        layout.setSpacing(3)
+        panel = self.brush_panel
+        self.stroke_stabilize = LabeledSlider("抖动修正", 0, 100, 0, " %")
+        self.stroke_stabilize.setToolTip(panel.s_stab.toolTip())
+        self.stroke_stabilize.slider.setAccessibleName("抖动修正")
+        self.stroke_stabilize.slider.valueChanged.connect(panel.s_stab.slider.setValue)
+        panel._track_drag(self.stroke_stabilize)
+        layout.addWidget(self.stroke_stabilize)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.stroke_pressure_size = QCheckBox("压感大小")
+        self.stroke_pressure_opacity = QCheckBox("压感浓淡")
+        for quick, original in ((self.stroke_pressure_size, panel.cb_psize),
+                                (self.stroke_pressure_opacity, panel.cb_popacity)):
+            quick.setAccessibleName(original.text())
+            quick.setToolTip(original.toolTip())
+            quick.toggled.connect(original.setChecked)
+            row.addWidget(quick, 1)
+        layout.addLayout(row)
+        controls.hide()
+        return controls
+
+    def _sync_stroke_controls(self):
+        self.stroke_controls.setVisible(not self.doc.pixel_art
+                                        and self.current_tool in ("brush", "eraser", "smudge"))
+        brush = self.brush_panel.brush
+        self.stroke_stabilize.set_value(brush.stabilize * 100)
+        with QSignalBlocker(self.stroke_pressure_size), QSignalBlocker(self.stroke_pressure_opacity):
+            self.stroke_pressure_size.setChecked(brush.pressure_size)
+            self.stroke_pressure_opacity.setChecked(brush.pressure_opacity)
 
     def _set_size(self, v):
         if getattr(self, "_syncing_brush_sliders", False):
@@ -2405,6 +2518,7 @@ class MainWindow(QWidget):
     def _on_sym_pick(self, on):
         self.canvas.pick_symmetry = bool(on)
         if on:
+            self.sym_menu.hide()
             self.hint.setText("在画布上点一下，对称轴心就落在那里")
             self.canvas.setFocus()
 
@@ -2478,6 +2592,7 @@ class MainWindow(QWidget):
         self.color_panel.colorChanged.connect(self._on_color)
         self.brush_panel.changed.connect(self.canvas.refresh_brush_cursor)
         self.brush_panel.changed.connect(self._sync_screen_dots)
+        self.brush_panel.changed.connect(self._sync_stroke_controls)
         self.brush_panel.presetChanged.connect(self._on_preset_changed)
         self.layers_panel.changed.connect(self._on_layers_changed)
         self.layers_panel.activeChanged.connect(self._on_active_layer)
@@ -2852,7 +2967,10 @@ class MainWindow(QWidget):
         keys = ("canvas_split", "dock_split")
         if enabled and self._normal_split_states is None:
             self._normal_split_states = {key: getattr(self, key).saveState() for key in keys}
-        self.brush_panel.setVisible(not enabled)
+        brush_tab = self.inspector_pages.indexOf(self.brush_panel)
+        if enabled and self.inspector_tabs.currentIndex() == brush_tab:
+            self.inspector_tabs.setCurrentIndex(0)
+        self.inspector_tabs.setTabVisible(brush_tab, not enabled)
         self.preset_bar.setVisible(not enabled)
         self.rail.set_pixel_workspace(enabled)
         self.a_smooth.setEnabled(not enabled)
@@ -3231,7 +3349,7 @@ class MainWindow(QWidget):
         remember_project(path, self._qsettings())
         self.hint.setText(notice or f"已打开「{doc.title}」")
         if notice:
-            dialogs.tell(self, "PSD 导入说明", notice)
+            dialogs.tell(self, "导入说明", notice)
         return True
 
     def import_image(self):
@@ -3360,14 +3478,12 @@ class MainWindow(QWidget):
             path = (path[:-4] if path.lower().endswith(".png") else path) + ".jpg"
         elif not path.lower().endswith((".png", ".jpg", ".jpeg")):
             path += ".png"
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            saved = export_image(self.doc, path, percent=percent)
-        finally:
-            QApplication.restoreOverrideCursor()
+        doc = self.doc
+        saved = run_export(self, "正在导出图片", 0,
+                           lambda *_: export_image(doc, path, percent=percent), cancellable=False)
         if saved:
             self._show_exported_size(path, percent)
-        else:
+        elif saved is False:
             dialogs.tell(self, "导出失败", "无法写入文件。", kind="warning")
 
     def export_single_layer(self, layer=None):
@@ -3399,14 +3515,12 @@ class MainWindow(QWidget):
         if not path.lower().endswith(".png"):
             dialogs.tell(self, "导出失败", "请使用 .png 文件扩展名。", kind="warning")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            saved = export_layer_png(doc, layer, path, percent=percent)
-        finally:
-            QApplication.restoreOverrideCursor()
+        saved = run_export(self, "正在导出图层 PNG", 0,
+                           lambda *_: export_layer_png(doc, layer, path, percent=percent),
+                           cancellable=False)
         if saved:
             self._show_exported_size(path, percent)
-        else:
+        elif saved is False:
             dialogs.tell(self, "导出失败", "无法写入 PNG 文件。", kind="warning")
 
     def _show_exported_size(self, path, percent):
@@ -3425,14 +3539,11 @@ class MainWindow(QWidget):
             return
         if not path.lower().endswith(".psd"):
             path += ".psd"
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            n = psd_export.export_psd(self.doc, path)
-        except Exception as e:      # noqa: BLE001
-            QApplication.restoreOverrideCursor()
-            dialogs.tell(self, "导出失败", f"无法写入 PSD：\n{e}", kind="warning")
+        doc = self.doc
+        n = run_export(self, "正在导出 PSD", 0, lambda *_: psd_export.export_psd(doc, path),
+                       cancellable=False)
+        if n is None:
             return
-        QApplication.restoreOverrideCursor()
         self.hint.setText(
             f"已导出 {os.path.basename(path)}（{n / 1048576:.1f} MB，"
             f"{len(self.doc.layers)} 层，可用 Photoshop 直接打开继续修）")
@@ -4537,6 +4648,7 @@ class MainWindow(QWidget):
         self.color_panel.set_collapsed(False)
         self.brush_panel.set_collapsed(False)
         self.preset_bar.set_collapsed(False)
+        self.inspector_tabs.setCurrentIndex(0)
         if self.brush_panel._scroll is not None:
             self.brush_panel._scroll.verticalScrollBar().setValue(0)
         self.sym_panel._cap_content_height()

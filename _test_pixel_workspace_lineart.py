@@ -64,7 +64,8 @@ QTest.keyClick(canvas, Qt.Key_0, Qt.AltModifier)
 assert slider.value() == 0
 window._switch_doc(window.docs.index(original))
 app.processEvents()
-assert not window.preset_bar.isHidden() and not window.brush_panel.isHidden()
+assert not window.preset_bar.isHidden() and window.inspector_tabs.isTabVisible(
+    window.inspector_pages.indexOf(window.brush_panel))
 assert not window.rail.buttons["smudge"].isHidden() and window.current_tool == "smudge"
 assert abs(window.canvas_split.sizes()[1] - original_panels[1]) <= 3
 window._switch_doc(window.docs.index(doc))

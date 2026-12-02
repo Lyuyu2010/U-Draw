@@ -1326,7 +1326,7 @@ class PresetBar(Section):
     DEFAULT_HEIGHT = 184
 
     def __init__(self, panel, parent=None):
-        super().__init__("画笔", parent)
+        super().__init__("笔刷预设", parent)
         self._min_h = 140
         self._hint_h = self.DEFAULT_HEIGHT
         self.setMinimumHeight(self._min_h)
@@ -2538,7 +2538,7 @@ class SymmetryPanel(Section):
              ("quad", "四象"), ("radial", "径向")]
 
     def __init__(self, sym: dict, parent=None):
-        super().__init__("对称", parent, scroll=True)
+        super().__init__("对称设置", parent, scroll=True)
         self.sym = sym
         self._syncing = False
 
@@ -2602,7 +2602,7 @@ class SymmetryPanel(Section):
         self.b_pick.toggled.connect(self.pickRequested.emit)
         # 「固定」：锁住轴心，画布上拖不动它（画的时候手滑碰到轴心不会把对称挪走）
         self.b_lock = QToolButton()
-        self.b_lock.setText("固定")
+        self.b_lock.setText("锁定轴心")
         self.b_lock.setToolTip("锁住轴心：画布上拖不动它，避免画的时候手滑把对称轴挪走\n"
                                "（「轴心居中 / 点选轴心」仍然可以改位置）")
         self.b_lock.setCheckable(True)

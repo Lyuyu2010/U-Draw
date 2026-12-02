@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 
 import theme
 from project_format import PROJECT_EXT
-from preferences import APP_NAME, Preferences
+from preferences import APP_NAME, APP_VERSION, Preferences
 from startup import StartWindow
 
 
@@ -234,8 +234,10 @@ def run_check(out_path: str) -> int:
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     # 自检模式没有事件循环，函数返回时局部 Qt 对象会被析构，打包版里这一步
-    # 偶尔会直接崩（0xC0000409 / exit 1）。结果文件已经落盘，直接退出最稳。
-    # 注意别在这里 flush 标准输出：--windowed 打包后 sys.stdout 是 None。
+    # 偶尔会直接崩。报告已经关闭，Windows 上跳过 DLL 的退出回调。
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.kernel32.TerminateProcess(ctypes.c_void_p(-1), 0)
     os._exit(0)
 
 
@@ -392,9 +394,9 @@ def _start_cleanup():
 def main():
     global SERVER_NAME
     _debug_log("argv=" + repr(sys.argv))
-    # 源码试用使用独立单实例管道，避免被旧版 EXE 抢走；不终止旧窗口。
+    # 本地试用版按版本区分单实例管道，可同时保留旧版窗口。
     if "--source" in sys.argv:
-        SERVER_NAME += "-source-brush-library"
+        SERVER_NAME += f"-preview-{APP_VERSION}"
     if "--check" in sys.argv:
         i = sys.argv.index("--check")
         out = sys.argv[i + 1] if len(sys.argv) > i + 1 else "check.txt"

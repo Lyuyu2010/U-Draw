@@ -6,6 +6,7 @@ import struct
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from layer_blend import PSD_BLEND_NAMES
+from project_format import LEGACY_ANIMATION_NOTICE
 
 PSD_LIMIT = 16384
 
@@ -14,7 +15,8 @@ def open_project_file(path):
     if Path(path).suffix.lower() == ".psd":
         return import_psd(path)
     from core import load_project
-    return load_project(path), ""
+    doc = load_project(path)
+    return doc, LEGACY_ANIMATION_NOTICE if getattr(doc, "legacy_animation_source", None) else ""
 
 
 def _check_header(stream):
