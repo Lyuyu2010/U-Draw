@@ -6,7 +6,7 @@
 
 U Draw 是一款面向插画、线稿和像素画的开源 Windows 绘画软件。它支持数位板压感、可自定义的笔刷、分层 PSD 和多画布工作区。
 
-**[下载 Windows 64 位安装包](https://github.com/Lyuyu2010/U-Draw/releases/latest)** · **[反馈问题](https://github.com/Lyuyu2010/U-Draw/issues)**
+**[下载 Windows 64 位安装包](https://github.com/Lyuyu2010/U-Draw/releases/latest)** · **[使用手册](docs/使用说明.md)** · **[反馈问题](https://github.com/Lyuyu2010/U-Draw/issues)**
 
 ## 3.6.0 版更新
 
