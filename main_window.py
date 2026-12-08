@@ -4,6 +4,7 @@
 
 import json
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 try:
@@ -11,20 +12,20 @@ try:
 except Exception:            # 非 Windows 环境没有，功能自动降级
     ctypes = None
 
-from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt,
+from PySide6.QtCore import (QByteArray, QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt,
                             QTimer, Signal)
 from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QIntValidator,
                            QGuiApplication,
                            QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
                                QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QMenu,
+                               QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
                                QPlainTextEdit, QPushButton,
-                               QSpinBox, QSplitter, QStackedWidget, QStatusBar, QStyle,
-                               QStyleOptionComboBox, QTabBar,
-                               QTextEdit, QToolButton, QVBoxLayout, QWidgetAction,
+                               QScrollArea, QSizePolicy, QSpinBox, QStatusBar, QStyle,
+                               QStyleOptionComboBox, QTabWidget,
+                               QTextEdit, QToolButton, QVBoxLayout,
                                QWidget)
 
 import dialogs
@@ -56,6 +57,7 @@ from project_format import (NATIVE_PROJECT_SUFFIXES, PROJECT_EXT, PROJECT_FILTER
 from psd_import import open_project_file
 from preferences import APP_NAME, APP_VERSION, Preferences, remember_project
 from settings_dialog import SettingsDialog
+from workspace import WorkspaceDock, install_stamp
 
 _FILTER_PREVIEW_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="udraw-filter")
 
@@ -199,11 +201,11 @@ class ToolRail(QWidget):
         self.setMinimumWidth(42)
         self.setMaximumWidth(78)
         bind_style(self, lambda: (f"background: {C.CHROME}; border-right: 1px solid {C.SEPARATOR};"))
-        lay = QVBoxLayout(self)
+        lay = QBoxLayout(QBoxLayout.TopToBottom, self)
         lay.setContentsMargins(4, 8, 4, 8)
         lay.setSpacing(4)
         self.buttons = {}
-        self._tool_layout = QVBoxLayout()
+        self._tool_layout = QBoxLayout(QBoxLayout.TopToBottom)
         self._tool_layout.setSpacing(lay.spacing())
         lay.addLayout(self._tool_layout)
         self._tool_dividers = {}
@@ -303,6 +305,23 @@ class ToolRail(QWidget):
         self.fg = QColor(20, 20, 20)
         self.bg = QColor(255, 255, 255)
         self.reference_button = rb
+        self._horizontal = False
+
+    def set_horizontal(self, horizontal):
+        if horizontal == self._horizontal:
+            return
+        self._horizontal = horizontal
+        direction = QBoxLayout.LeftToRight if horizontal else QBoxLayout.TopToBottom
+        self.layout().setDirection(direction)
+        self._tool_layout.setDirection(direction)
+        self.setMinimumWidth(0 if horizontal else 42)
+        self.setMaximumWidth(16777215 if horizontal else 78)
+        self.setMaximumHeight(55 if horizontal else 16777215)
+        for item in (self.layout().itemAt(i) for i in range(self.layout().count())):
+            if item.widget() is not None:
+                item.setAlignment(Qt.AlignCenter)
+        for item in (self._tool_layout.itemAt(i) for i in range(self._tool_layout.count())):
+            item.setAlignment(Qt.AlignCenter)
 
     def apply_preferences(self, prefs):
         lay = self._tool_layout
@@ -732,7 +751,7 @@ class NewDocDialog(QDialog):
         name = (self.name.text() or "").strip() or "未命名"
         return self.w.value(), self.h.value(), bg, name, self._pixel_mode
 
-class MainWindow(QWidget):
+class MainWindow(QMainWindow):
     # 从标签拖出来的独立窗口：不参与「记住窗口大小 / 布局」那套设置
     _secondary = False
     # 最后一个文档被搬走时，关窗口不要弹「还有未保存的修改」
@@ -772,7 +791,11 @@ class MainWindow(QWidget):
         self._onion_dim = 0.35
         self._refwin = None          # 参考图窗口（第一次点菜单才创建）
         self._zoom_target = "canvas"  # 缩放快捷键作用在谁身上：canvas / ref
-        self._normal_split_states = None
+        self._workspace_pixel = False
+        self._normal_dock_visibility = {}
+        self._workspace_ready = False
+        self._install_stamp = (install_stamp(os.path.dirname(sys.executable))
+                               if getattr(sys, 'frozen', False) else '')
         self._normal_tool = None
         self._eyedropper_press = None
         self._eyedropper_timer = QTimer(self)
@@ -797,15 +820,15 @@ class MainWindow(QWidget):
         self._build_ui()
         self._build_actions()
         self._bind()
-        self._restore_window_state()
         self._restore_prefs()
-        self._set_pixel_workspace(self.doc.pixel_art)
         if self.doc.pixel_art and self.current_tool in PIXEL_HIDDEN_TOOLS:
             self.rail.select("brush")
         self._sync_stroke_controls()
         self.apply_preferences(self.preferences)
         QApplication.instance().installEventFilter(self)
         self._bind_layout_save()
+        self._restore_window_state()
+        self._set_pixel_workspace(self.doc.pixel_art)
         # 布局恢复完再压一次对称面板：去掉说明文字省下的高度转给图层。
         QTimer.singleShot(0, self, self.sym_panel._cap_content_height)
         # 首帧自适应画布。注意：拖出独立窗口时文档会带着自己的缩放进来，
@@ -827,21 +850,34 @@ class MainWindow(QWidget):
         self._layout_timer.setSingleShot(True)
         self._layout_timer.setInterval(600)
         self._layout_timer.timeout.connect(self._save_window_state)
-        for key in self.SPLIT_KEYS:
-            sp = getattr(self, key, None)
-            if sp is not None:
-                sp.splitterMoved.connect(lambda *_: self._layout_timer.start())
-        for sec in (self.color_panel, self.sym_panel, self.brush_panel):
-            try:
-                sec.chev.clicked.connect(lambda *_: self._layout_timer.start())
-            except Exception:
-                pass
+        for dock in self.workspace_docks.values():
+            dock.layoutEdited.connect(self._queue_layout_save)
+        self.preset_bar.chev.clicked.connect(self._preset_folded)
+
+    def _queue_layout_save(self):
+        if self._workspace_ready and not self._secondary and self.isVisible():
+            self._layout_timer.start()
+
+    def _preset_folded(self):
+        dock = self.workspace_docks["presets"]
+        if not self.preset_bar._collapsed:
+            dock.setMaximumHeight(16777215)
+        self._resize_preset_dock()
+        self._queue_layout_save()
+
+    def _resize_preset_dock(self):
+        dock = self.workspace_docks["presets"]
+        if not dock.isFloating() and self.dockWidgetArea(dock) in (Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea):
+            target = 1 if self.preset_bar._collapsed else self.preset_bar._hint_h
+            dock.layout().invalidate()
+            self.layout().invalidate()
+            self.layout().activate()
+            self.resizeDocks([dock], [target + dock.titleBarWidget().height()], Qt.Vertical)
 
     # ------------------------------------------------------------ UI
     def _build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        self.setDockOptions(QMainWindow.AllowNestedDocks | QMainWindow.AllowTabbedDocks)
+        self.setTabPosition(Qt.AllDockWidgetAreas, QTabWidget.North)
 
         # 顶部菜单条
         bar = QWidget()
@@ -851,12 +887,12 @@ class MainWindow(QWidget):
         bl.setContentsMargins(2, 0, 8, 0)
         bl.setSpacing(2)
         self.menu_holder = bl
-        root.addWidget(bar)
+        self.setMenuWidget(bar)
 
-        # 选项栏（高度可拖：顶栏 ↔ 画布）
+        # 工具选项栏
         self.options_bar = QWidget()
         self.options_bar.setMinimumHeight(30)
-        self.options_bar.setMaximumHeight(110)
+        self.options_bar.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Preferred)
         bind_surface(self.options_bar, "CHROME")
         bar_lay = QVBoxLayout(self.options_bar)
         bar_lay.setContentsMargins(0, 0, 0, 0)
@@ -881,15 +917,7 @@ class MainWindow(QWidget):
         bar_lay.addWidget(row)
         bar_lay.addStretch(1)
 
-        # 中部
-        mid = QWidget()
-        ml = QHBoxLayout(mid)
-        ml.setContentsMargins(0, 0, 0, 0)
-        ml.setSpacing(0)
-
         self.rail = ToolRail()
-        ml.addWidget(self.rail)
-
         center = QWidget()
         cl = QVBoxLayout(center)
         cl.setContentsMargins(0, 0, 0, 0)
@@ -910,118 +938,49 @@ class MainWindow(QWidget):
             self.canvas.text_color = QColor(self._text_color_saved)
         # 文字工具编辑时点选项栏改字体/字号不算「离开」，别急着落字
         self.canvas.text_keep_parent = self.options_bar
-        # 上下可拖：画布 ←→ 画笔工作区
-        self.canvas_split = QSplitter(Qt.Vertical)
-        self.canvas_split.setChildrenCollapsible(False)
-        self.canvas_split.setHandleWidth(4)
-        self.canvas_split.addWidget(self.canvas)
-        self.canvas_split.addWidget(self.preset_bar)
-        self.canvas_split.setStretchFactor(0, 1)
-        self.canvas_split.setStretchFactor(1, 0)
-        self.canvas_split.setSizes([520, PresetBar.DEFAULT_HEIGHT])
-        cl.addWidget(self.canvas_split, 1)
+        cl.addWidget(self.canvas, 1)
+        self.setCentralWidget(center)
 
-        # 右侧面板：颜色 + 画笔（可上下滚动） / 图层
-        dock = QWidget()
-        dock.setMinimumWidth(248)
-        bind_surface(dock, "DOCK")
-        dl = QVBoxLayout(dock)
-        dl.setContentsMargins(0, 0, 0, 0)
-        dl.setSpacing(0)
-
-        # 一律带 parent 建：无父控件的面板在构造期间只要有子控件调了 show()，
-        # 就会自己变成一个独立小窗口闪一下（启动时那个 215×193 的小窗就是这么来的）。
         self.color_panel = ColorPanel(self)
-        self.sym_menu = QMenu(self)
-        self.sym_panel = SymmetryPanel(self.canvas.symmetry, self.sym_menu)
-        self.sym_panel.setFixedWidth(274)
-        self.sym_panel.chev.hide()
-        sym_action = QWidgetAction(self.sym_menu)
-        sym_action.setDefaultWidget(self.sym_panel)
-        self.sym_menu.addAction(sym_action)
+        self.sym_panel = SymmetryPanel(self.canvas.symmetry, self)
         self.layers_panel = LayersPanel(self)
-
-        inspector = QWidget()
-        il = QVBoxLayout(inspector)
-        il.setContentsMargins(0, 0, 0, 0)
-        il.setSpacing(0)
         self.stroke_controls = self._build_stroke_controls()
-        self.inspector_tabs = QTabBar()
-        self.inspector_tabs.setAccessibleName("工作区面板")
-        self.inspector_tabs.setExpanding(True)
-        self.inspector_tabs.setDrawBase(False)
-        bind_style(self.inspector_tabs, lambda: (
-            f"QTabBar {{ background: {C.TAB_STRIP}; }}"
-            f"QTabBar::tab {{ color: {C.TEXT_DIM}; font-size: 12px; min-height: 28px;"
-            "padding: 0 8px; border-bottom: 2px solid transparent; }"
-            f"QTabBar::tab:selected {{ color: {C.TEXT}; border-bottom-color: {C.ACCENT}; }}"
-            f"QTabBar::tab:hover {{ background: {C.HOVER}; }}"
-        ))
-        pages = self.inspector_pages = QStackedWidget()
-        for label, panel in (("颜色", self.color_panel), ("工具参数", self.brush_panel)):
-            self.inspector_tabs.addTab(label)
-            self.inspector_tabs.setTabToolTip(pages.count(), label)
-            panel.title_label.hide()
+        for panel in (self.color_panel, self.brush_panel, self.sym_panel):
             panel.chev.hide()
-            # Some panels have contextual commands in their header.
-            if panel is self.color_panel:
-                panel.head_layout.parentWidget().hide()
-            pages.addWidget(panel)
-        self.inspector_tabs.currentChanged.connect(pages.setCurrentIndex)
-        il.addWidget(self.inspector_tabs)
-        il.addWidget(pages, 1)
-        il.addWidget(self.stroke_controls)
-
-        # Keep layers visible while looking at other tool settings.
-        self.dock_split = QSplitter(Qt.Vertical)
-        self.dock_split.setChildrenCollapsible(False)
-        self.dock_split.setHandleWidth(4)
-        self.dock_split.addWidget(inspector)
-        self.dock_split.addWidget(self.layers_panel)
-        self.dock_split.setStretchFactor(0, 0)
-        self.dock_split.setStretchFactor(1, 1)
-        self.dock_split.setSizes([310, 280])
         self.brush_panel.setMinimumHeight(150)
         self.layers_panel.setMinimumHeight(167)
-        dl.addWidget(self.dock_split)
 
-        # 左右可拖：画布 ←→ 右面板（像原版那样自己调宽度）
-        self.main_split = QSplitter(Qt.Horizontal)
-        self.main_split.setChildrenCollapsible(False)
-        self.main_split.setHandleWidth(4)
-        self.main_split.addWidget(center)
-        self.main_split.addWidget(dock)
-        self.main_split.setStretchFactor(0, 1)
-        self.main_split.setStretchFactor(1, 0)
-        self.main_split.setSizes([1000, 282])
-
-        # 左右可拖：左侧工具栏 ←→ 画布
-        self.left_split = QSplitter(Qt.Horizontal)
-        self.left_split.setChildrenCollapsible(False)
-        self.left_split.setHandleWidth(4)
-        self.left_split.addWidget(self.rail)
-        self.left_split.addWidget(self.main_split)
-        self.left_split.setStretchFactor(0, 0)
-        self.left_split.setStretchFactor(1, 1)
-        self.left_split.setSizes([42, 1200])
-        ml.addWidget(self.left_split, 1)
-
-        # 上下可拖：顶部选项栏 ←→ 画布
-        self.top_split = QSplitter(Qt.Vertical)
-        self.top_split.setChildrenCollapsible(False)
-        self.top_split.setHandleWidth(4)
-        self.top_split.addWidget(self.options_bar)
-        self.top_split.addWidget(mid)
-        self.top_split.setStretchFactor(0, 0)
-        self.top_split.setStretchFactor(1, 1)
-        self.top_split.setSizes([30, 800])
-        root.addWidget(self.top_split, 1)
+        options = QScrollArea()
+        options.setWidgetResizable(True)
+        options.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        options.setFrameShape(QFrame.NoFrame)
+        options.setWidget(self.options_bar)
+        options.setMinimumHeight(32)
+        options.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        options.setFixedHeight(42)
+        self.workspace_docks = {}
+        headers = {"color": self.color_panel, "parameters": self.brush_panel,
+                   "layers": self.layers_panel.header_section, "presets": self.preset_bar,
+                   "symmetry": self.sym_panel}
+        for key, name, widget in (
+            ("tools", "工具栏", self.rail), ("options", "工具选项", options),
+            ("color", "颜色", self.color_panel), ("parameters", "工具参数", self.brush_panel),
+            ("stroke", "笔触快捷设置", self.stroke_controls), ("layers", "图层", self.layers_panel),
+            ("presets", "笔刷预设", self.preset_bar), ("symmetry", "对称设置", self.sym_panel),
+        ):
+            dock = WorkspaceDock(key, name, widget, self, short_label="工具" if key == "tools" else None,
+                                 section=headers.get(key))
+            self.workspace_docks[key] = dock
+        tools = self.workspace_docks["tools"]
+        tools.dockLocationChanged.connect(self._orient_tool_rail)
+        self.brush_panel.editor = self
+        self._place_default_docks()
 
         # 状态栏
         self.status = QStatusBar()
         self.status.setFixedHeight(28)
         self.status.setSizeGripEnabled(False)
-        root.addWidget(self.status)
+        self.setStatusBar(self.status)
         self.hint = QLabel("就绪")
         bind_style(self.hint, lambda: (f"color: {C.TEXT_FAINT}; font-size: 11px; padding-left: 8px;"))
         self.status.addWidget(self.hint)
@@ -1053,14 +1012,12 @@ class MainWindow(QWidget):
         self.layers_panel.set_document(self.doc)
         self.rail.select("brush")
         self._refresh_title()
-        # 分隔条样式：窗口级一次下发（以前 5 个分栏各设一次，每次都要重新 polish
-        # 整棵子树，合计 86ms；这样只要 17ms，新建窗口 / 拖出独立窗口都更快）
-        bind_style(self, lambda: (f"MainWindow {{ background: {C.DOCK}; }}"
-            f"QSplitter::handle {{ background: #3C3C3C; }}"
-            f"QSplitter::handle:hover {{ background: #4E4E4E; }}"
-            f"QSplitter::handle:pressed {{ background: {C.ACCENT}; }}"
-            f"QSplitter::handle:vertical {{ height: 4px; }}"
-            f"QSplitter::handle:horizontal {{ width: 4px; }}"))
+        bind_style(self, lambda: (
+            f"MainWindow {{ background: {C.DOCK}; }}"
+            f"MainWindow::separator {{ background: {C.SEPARATOR}; width: 4px; height: 4px; }}"
+            f"MainWindow::separator:hover {{ background: {C.ACCENT}; }}"
+            f"QTabBar::tab {{ padding: 4px 9px; color: {C.TEXT_DIM}; background: {C.TAB_STRIP}; }}"
+            f"QTabBar::tab:selected {{ color: {C.TEXT}; border-bottom: 2px solid {C.ACCENT}; }}"))
         self.hint.setText("提示：画笔 / 橡皮 / 涂抹的选项栏里有「对称」下拉，选中即开镜像绘图；"
                           "图层右键可新建组 / 解散组；背景层固定在最底层，铺满画布的色块"
                           "拖动时会自动吸附对齐")
@@ -1088,85 +1045,80 @@ class MainWindow(QWidget):
         # 面板布局、最近文件仍能读回来，不会像第一次启动那样重置。
         return QSettings("PhotoCraftDraw", "PhotoCraftDraw")
 
-    # 右侧面板改版后，旧的分栏比例会把画笔面板压得太窄，这里只在版本一致时恢复
-    # v11：预设区去掉了分类标签、末尾多了「新建画笔」格子，旧比例会把格子挤成一条缝
-    LAYOUT_VERSION = 13
-    PRESET_HEIGHT_VERSION = 2
+    WORKSPACE_VERSION = 1
+    PIXEL_HIDDEN_DOCKS = ("parameters", "presets", "stroke")
 
-    SPLIT_KEYS = ("main_split", "dock_split", "left_split", "top_split",
-                  "canvas_split")
+    def _orient_tool_rail(self, area):
+        horizontal = area in (Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea)
+        self.rail.set_horizontal(horizontal)
 
-    def _splitter_defaults(self, sp):
-        """各分栏的默认尺寸（「复位工作区」用）。"""
-        if sp is self.main_split:
-            return [1000, 282]
-        if sp is self.dock_split:
-            available = sp.height() - sp.handleWidth() * (sp.count() - 1)
-            color = self.color_panel.preferred_height(available)
-            shortcuts = 0 if self.stroke_controls.isHidden() else self.stroke_controls.sizeHint().height()
-            inspector = max(230, color + self.inspector_tabs.sizeHint().height() + shortcuts)
-            return [inspector, max(167, available - inspector)]
-        if sp is self.canvas_split:
-            total = sp.height() - sp.handleWidth()
-            brushes = (25 if self.preset_bar._collapsed else
-                       min(PresetBar.DEFAULT_HEIGHT, max(122, round(total * .23))))
-            return [max(240, total - brushes), brushes]
-        if sp is self.left_split:
-            return [42, 1200]
-        if sp is self.top_split:
-            return [30, 800]
-        return sp.sizes()
+    def _place_default_docks(self):
+        ds = self.workspace_docks
+        for key, area in (
+            ("tools", Qt.LeftDockWidgetArea), ("options", Qt.TopDockWidgetArea),
+            ("color", Qt.RightDockWidgetArea), ("parameters", Qt.RightDockWidgetArea),
+            ("stroke", Qt.RightDockWidgetArea), ("layers", Qt.RightDockWidgetArea),
+            ("presets", Qt.BottomDockWidgetArea), ("symmetry", Qt.TopDockWidgetArea),
+        ):
+            dock = ds[key]
+            if dock.isFloating():
+                dock.setFloating(False)
+            self.removeDockWidget(dock)
+            self.addDockWidget(area, dock)
+            dock.setVisible(key != "symmetry")
+        for corner in (Qt.TopLeftCorner, Qt.TopRightCorner):
+            self.setCorner(corner, Qt.TopDockWidgetArea)
+        self.setCorner(Qt.BottomLeftCorner, Qt.LeftDockWidgetArea)
+        self.setCorner(Qt.BottomRightCorner, Qt.RightDockWidgetArea)
+        self.splitDockWidget(ds["color"], ds["stroke"], Qt.Vertical)
+        self.splitDockWidget(ds["stroke"], ds["layers"], Qt.Vertical)
+        self.tabifyDockWidget(ds["color"], ds["parameters"])
+        ds["color"].raise_()
+        self._orient_tool_rail(Qt.LeftDockWidgetArea)
 
     def _restore_window_state(self):
-        if getattr(self, "_secondary", False):
-            QTimer.singleShot(0, self, self._apply_workspace_defaults)
-            return          # 独立窗口用默认大小，别把主窗口的位置抄过来
         st = self._qsettings()
-        geo = st.value("window/geometry")
-        if geo is not None:
-            self.restoreGeometry(geo)
-        try:
-            ver = int(st.value("window/layout_version", 1))
-        except (TypeError, ValueError):
-            ver = 1
-        if ver != self.LAYOUT_VERSION:
-            QTimer.singleShot(0, self, self._apply_workspace_defaults)
-            return
-        restore_preset_size = (st.value("window/preset_height_version", 0, type=int)
-                               == self.PRESET_HEIGHT_VERSION)
-        expanded = (st.value("window/presets_expanded_height", PresetBar.DEFAULT_HEIGHT, type=int)
-                    if restore_preset_size else PresetBar.DEFAULT_HEIGHT)
-        if expanded >= self.preset_bar._min_h:
-            self.preset_bar._hint_h = expanded
-            self.preset_bar._hint_real = True
-        # 折叠状态要先恢复：它会改分栏高度，晚于 setSizes 就会把比例冲掉
-        val = st.value("window/collapsed_presets")
-        if val is not None:
-            self.preset_bar.set_collapsed(str(val).lower() in ("true", "1"))
-        for key in self.SPLIT_KEYS:
-            if key == "canvas_split" and not restore_preset_size:
-                continue
-            sp = getattr(self, key, None)
-            data = st.value("window/" + key)
-            if sp is not None and data is not None:
-                sp.restoreState(data)
+        first_install = bool(self._install_stamp and st.value("workspace/install_stamp") != self._install_stamp)
+        if not self._secondary and not first_install:
+            geo = st.value("window/geometry")
+            if isinstance(geo, QByteArray):
+                self.restoreGeometry(geo)
+            state = st.value("workspace/docks")
+            if isinstance(state, QByteArray) and self.restoreState(state, self.WORKSPACE_VERSION):
+                height = st.value("workspace/presets_expanded_height", PresetBar.DEFAULT_HEIGHT, type=int)
+                self.preset_bar._hint_h = max(self.preset_bar._min_h, height)
+                self.preset_bar._hint_real = True
+                self.preset_bar.set_collapsed(st.value("workspace/presets_collapsed", False, type=bool))
+                for key in self.PIXEL_HIDDEN_DOCKS:
+                    show = st.value("workspace/visible_" + key, True, type=bool)
+                    self.workspace_docks[key].setVisible(show)
+                    self.workspace_docks[key].widget().setVisible(show)
+                for dock in self.workspace_docks.values():
+                    dock.ensure_on_screen()
+                self._workspace_ready = True
+                return
+        QTimer.singleShot(0, self, self._initialize_workspace)
+
+    def _initialize_workspace(self):
+        self._apply_workspace_defaults()
+        self._workspace_ready = True
+        self._save_window_state()
 
     def _save_window_state(self):
-        if getattr(self, "_secondary", False):
-            return          # 独立窗口不写「主窗口大小 / 布局」，免得把主窗口的设置冲掉
+        if self._secondary or not self._workspace_ready:
+            return
         st = self._qsettings()
         st.setValue("window/geometry", self.saveGeometry())
-        for key in self.SPLIT_KEYS:
-            sp = getattr(self, key, None)
-            if sp is not None:
-                normal = self._normal_split_states or {}
-                st.setValue("window/" + key, normal[key] if key in normal else sp.saveState())
-        st.setValue("window/collapsed_presets", self.preset_bar._collapsed)
-        presets_h = (self.preset_bar._hint_h if self.preset_bar._collapsed or self.preset_bar.isHidden()
-                     else self.preset_bar.height())
-        st.setValue("window/presets_expanded_height", presets_h)
-        st.setValue("window/layout_version", self.LAYOUT_VERSION)
-        st.setValue("window/preset_height_version", self.PRESET_HEIGHT_VERSION)
+        st.setValue("workspace/docks", self.saveState(self.WORKSPACE_VERSION))
+        st.setValue("workspace/presets_collapsed", self.preset_bar._collapsed)
+        height = (self.preset_bar._hint_h if self.preset_bar._collapsed or self._workspace_pixel
+                  else self.preset_bar.height())
+        st.setValue("workspace/presets_expanded_height", max(self.preset_bar._min_h, height))
+        for key in self.PIXEL_HIDDEN_DOCKS:
+            shown = self._normal_dock_visibility[key] if self._workspace_pixel else not self.workspace_docks[key].isHidden()
+            st.setValue("workspace/visible_" + key, shown)
+        if self._install_stamp:
+            st.setValue("workspace/install_stamp", self._install_stamp)
         st.sync()
 
     # ------------------------------------------------------------ 使用偏好
@@ -1491,7 +1443,12 @@ class MainWindow(QWidget):
 
         # 工作区：几块面板都能拖，拖乱了用这一项一键还原
         m_view.addSeparator()
+        workspace_menu = m_view.addMenu("工作区")
+        for dock in self.workspace_docks.values():
+            workspace_menu.addAction(dock.toggleViewAction())
+        workspace_menu.addSeparator()
         a_reset = self._act("复位工作区", self.reset_workspace)
+        workspace_menu.addAction(a_reset)
         m_view.addAction(a_reset)
 
         m_filter = QMenu("滤镜", self)
@@ -2141,11 +2098,17 @@ class MainWindow(QWidget):
                 "　份数可直接在选项栏调节，轴心在「对称设置」里调节")
 
     def open_sym_panel(self):
-        anchor = self.sender()
-        if not isinstance(anchor, QWidget):
-            anchor = self.options_bar
         self.sym_panel.sync()
-        self.sym_menu.popup(anchor.mapToGlobal(QPoint(0, anchor.height())))
+        dock = self.workspace_docks["symmetry"]
+        if dock.isHidden():
+            if not dock.isFloating():
+                anchor = self.sender()
+                if isinstance(anchor, QWidget):
+                    dock.setFloating(True)
+                    dock.move(anchor.mapToGlobal(QPoint(0, anchor.height())))
+            dock.show()
+            dock.ensure_on_screen()
+        dock.raise_()
 
     def _opt_slider(self, name, lo, hi, val, suffix, slot, width=120):
         holder = QWidget()
@@ -2306,12 +2269,10 @@ class MainWindow(QWidget):
             quick.toggled.connect(original.setChecked)
             row.addWidget(quick, 1)
         layout.addLayout(row)
-        controls.hide()
         return controls
 
     def _sync_stroke_controls(self):
-        self.stroke_controls.setVisible(not self.doc.pixel_art
-                                        and self.current_tool in ("brush", "eraser", "smudge"))
+        self.stroke_controls.setEnabled(self.current_tool in ("brush", "eraser", "smudge"))
         brush = self.brush_panel.brush
         self.stroke_stabilize.set_value(brush.stabilize * 100)
         with QSignalBlocker(self.stroke_pressure_size), QSignalBlocker(self.stroke_pressure_opacity):
@@ -2518,7 +2479,6 @@ class MainWindow(QWidget):
     def _on_sym_pick(self, on):
         self.canvas.pick_symmetry = bool(on)
         if on:
-            self.sym_menu.hide()
             self.hint.setText("在画布上点一下，对称轴心就落在那里")
             self.canvas.setFocus()
 
@@ -2740,7 +2700,7 @@ class MainWindow(QWidget):
         if self.pressure_label.text() != want:
             self.pressure_label.setText(want)
             self.pressure_label.setToolTip(
-                "数位板真实压力" if real else
+                "数位板压力（已应用设置中的灵敏度曲线）" if real else
                 "没收到数位板压力，正按运笔速度模拟。\n"
                 "想让真实压感生效：在数位板驱动里打开「Windows Ink」，"
                 "然后在画布上重新落笔。")
@@ -2963,23 +2923,20 @@ class MainWindow(QWidget):
         self.canvas.restore_view(None if fit else self._views.get(id(doc)))
 
     def _set_pixel_workspace(self, enabled):
-        # 隐藏面板前保存普通工作区的分栏，关闭像素画时也能写回正常布局。
-        keys = ("canvas_split", "dock_split")
-        if enabled and self._normal_split_states is None:
-            self._normal_split_states = {key: getattr(self, key).saveState() for key in keys}
-        brush_tab = self.inspector_pages.indexOf(self.brush_panel)
-        if enabled and self.inspector_tabs.currentIndex() == brush_tab:
-            self.inspector_tabs.setCurrentIndex(0)
-        self.inspector_tabs.setTabVisible(brush_tab, not enabled)
-        self.preset_bar.setVisible(not enabled)
+        if enabled != self._workspace_pixel:
+            self._workspace_pixel = enabled
+            for key in self.PIXEL_HIDDEN_DOCKS:
+                dock = self.workspace_docks[key]
+                if enabled:
+                    self._normal_dock_visibility[key] = not dock.isHidden()
+                visible = not enabled and self._normal_dock_visibility[key]
+                dock.widget().setVisible(visible)
+                dock.setVisible(visible)
+                dock.toggleViewAction().setEnabled(not enabled)
         self.rail.set_pixel_workspace(enabled)
         self.a_smooth.setEnabled(not enabled)
         self.a_psize.setEnabled(not enabled)
         self.a_popacity.setEnabled(not enabled)
-        if not enabled and self._normal_split_states is not None:
-            for key, state in self._normal_split_states.items():
-                getattr(self, key).restoreState(state)
-            self._normal_split_states = None
 
     def _apply_doc(self, doc: Document, fit=False):
         """把某个文档接到画布/面板上（不动文档列表）。"""
@@ -4634,30 +4591,25 @@ class MainWindow(QWidget):
                           "　（触摸板双指捏合也能缩放，双指滑动平移画布）")
 
     def reset_workspace(self):
-        """复位工作区：左侧工具栏宽度、顶部选项栏高度、右侧各栏比例都回到默认。"""
         self._apply_workspace_defaults()
         self._save_window_state()
-        self.hint.setText("工作区已复位（左侧工具栏 / 顶部选项栏 / 右侧面板比例都回到默认）")
+        self.hint.setText("已恢复默认工作区。拖动面板标题可停靠或浮动。")
 
     def _apply_workspace_defaults(self):
-        # 先恢复各面板默认的折叠状态：对称展开着的时候按 25px 分配，
-        # 会算出「分栏 25、面板最小 30」这种对不上的情况，看起来就是重叠。
-        if self.doc.pixel_art:
-            self._set_pixel_workspace(False)
-        self.sym_panel.set_collapsed(False)      # 对称默认展开，别让人以为没这功能
+        self._set_pixel_workspace(False)
+        self._place_default_docks()
+        self.preset_bar.set_collapsed(False)
+        self.sym_panel.set_collapsed(False)
         self.color_panel.set_collapsed(False)
         self.brush_panel.set_collapsed(False)
-        self.preset_bar.set_collapsed(False)
-        self.inspector_tabs.setCurrentIndex(0)
         if self.brush_panel._scroll is not None:
             self.brush_panel._scroll.verticalScrollBar().setValue(0)
         self.sym_panel._cap_content_height()
-        for sp in (self.main_split, self.dock_split,
-                   self.top_split, self.left_split, self.canvas_split):
-            if sp is not None:
-                sp.setSizes(self._splitter_defaults(sp))
-        if self.doc.pixel_art:
-            self._set_pixel_workspace(True)
+        ds = self.workspace_docks
+        self.resizeDocks([ds["tools"], ds["color"]], [46, 282], Qt.Horizontal)
+        self.resizeDocks([ds["color"], ds["stroke"], ds["layers"]], [330, 78, 250], Qt.Vertical)
+        self.resizeDocks([ds["presets"]], [PresetBar.DEFAULT_HEIGHT], Qt.Vertical)
+        self._set_pixel_workspace(self.doc.pixel_art)
         self.canvas.update()
 
     # ------------------------------------------------------------ 其它
@@ -4691,6 +4643,7 @@ class MainWindow(QWidget):
 
     def apply_preferences(self, prefs):
         self.preferences, self.keys = prefs, prefs.keys
+        self.canvas.tablet_profile = prefs.tablet
         self.canvas.set_refresh_mode(prefs.canvas_refresh)
         self.color_panel.set_picker_style(prefs.color_picker)
         autosave_service().configure(prefs.autosave_enabled, prefs.autosave_minutes,
@@ -4818,18 +4771,25 @@ class MainWindow(QWidget):
 
     def eventFilter(self, obj, event):
         kind = event.type()
+        if kind in (QEvent.Enter, QEvent.TabletMove):
+            canvas = self.canvas
+            if (canvas._inside and not canvas._tablet_contact and isinstance(obj, QWidget)
+                    and obj is not canvas and not canvas.isAncestorOf(obj)
+                    and not obj.isAncestorOf(canvas)):
+                canvas._mark_inside(False)
         if kind in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) and isinstance(obj, QWidget):
             target = obj.window()
-            if target is self or (self._refwin is not None and target is self._refwin):
+            workspace_dock = isinstance(target, WorkspaceDock) and self.isAncestorOf(target)
+            if target is self or workspace_dock or (self._refwin is not None and target is self._refwin):
                 if kind == QEvent.ShortcutOverride:
                     command = self.keys.command(event)
-                    allowed = (target is self or
+                    allowed = (target is self or workspace_dock or
                                command in ("放大", "缩小", "适应窗口", "实际像素"))
                     handled = bool(command) and allowed and not self._typing()
                 elif kind == QEvent.KeyPress:
                     handled = self._press_command(event, layer_panel=(
                         obj is self.layers_panel or self.layers_panel.isAncestorOf(obj)),
-                        reference_only=target is not self)
+                        reference_only=target is not self and not workspace_dock)
                 else:
                     handled = self._release_command(event)
                 if handled:
@@ -4870,6 +4830,7 @@ class MainWindow(QWidget):
                 e.ignore()
                 return
             self._remove_document(index)
+        self._layout_timer.stop()
         self._save_window_state()
         if self._refwin is not None:
             try:

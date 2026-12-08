@@ -5,11 +5,12 @@ import os
 
 from PySide6.QtCore import QSettings, Qt
 from canvas_refresh import REFRESH_MODES
+from tablet_profile import TabletProfile
 from color_picker import PICKER_STYLES
 from PySide6.QtGui import QKeySequence
 
 APP_NAME = "U Draw"
-APP_VERSION = "3.6.0"
+APP_VERSION = "3.6.2"
 DEFAULT_UNDO_LIMIT = 60
 MAX_UNDO_LIMIT = 500
 DEFAULT_AUTOSAVE_MINUTES = 5
@@ -141,6 +142,7 @@ def _read_number(store, key, default, maximum, minimum=1):
 class Preferences:
     def __init__(self, store=None):
         self.store = settings() if store is None else store
+        self.tablet = TabletProfile.from_data(_read_json(self.store, "tablet/profile", {}))
         self.gpu_canvas = self.store.value("ui/gpu_canvas", True, type=bool)
         self.canvas_refresh = self.store.value("ui/canvas_refresh", "auto", type=str)
         if self.canvas_refresh not in REFRESH_MODES:
@@ -162,6 +164,7 @@ class Preferences:
         self.keys = ShortcutMap(_read_json(self.store, "ui/shortcuts", {}))
 
     def save(self):
+        self.store.setValue("tablet/profile", json.dumps(self.tablet.as_dict()))
         self.store.setValue("ui/theme", self.appearance)
         self.store.setValue("ui/color_picker", self.color_picker)
         self.store.setValue("ui/gpu_canvas", self.gpu_canvas)

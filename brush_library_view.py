@@ -13,6 +13,7 @@ from theme import C, bind_style, title_bar
 class BrushCard(QWidget):
     chosen = Signal(int)
     editing = Signal(int)
+    resetting = Signal(int)
     favorite = Signal(int)
     exporting = Signal(int)
     def __init__(self, index, brush, selected, parent=None):
@@ -51,11 +52,15 @@ class BrushCard(QWidget):
     def contextMenuEvent(self, event):
         menu = QMenu(self)
         edit = menu.addAction("编辑画笔…")
+        reset = menu.addAction("重置画笔参数…")
+        reset.setEnabled(brushes.builtin_origin(self.brush) in brushes.BUILTIN)
         favorite = menu.addAction("切换常用收藏")
         export = menu.addAction("导出画笔…")
         clicked = menu.exec(event.globalPos())
         if clicked is edit:
             self.editing.emit(self.index)
+        elif clicked is reset:
+            self.resetting.emit(self.index)
         elif clicked is favorite:
             self.favorite.emit(self.index)
         elif clicked is export:
@@ -221,6 +226,7 @@ class BrushLibraryWindow(QDialog):
             card = BrushCard(index,b,index==self.panel.current)
             card.chosen.connect(self.choose)
             card.editing.connect(self.edit)
+            card.resetting.connect(self.panel.reset_preset)
             card.favorite.connect(self.panel.toggle_favorite)
             card.exporting.connect(self.panel.export_preset)
             self.grid.addWidget(card,n//cols,n%cols)

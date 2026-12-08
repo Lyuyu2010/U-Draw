@@ -338,13 +338,19 @@ class Brush:
             return max(1.0, self.spread if self.spread > 0.001 else self.size)
         return max(1.0, self.size)
 
-    def diameter(self, pressure: float) -> float:
+    _tablet_size_range = None  # Stroke-local calibration, never saved into a brush preset.
+
+    def diameter(self, pressure: float, size_range=None) -> float:
         size = self.size
         # 喷点类：范围是外圈，笔尖不能比外圈还大。
         if self.kind in SPRAY_KINDS:
             size = min(size, self.range_diameter())
         if not self.pressure_size:
             return max(0.6, size)
+        limits = self._tablet_size_range if size_range is None else size_range
+        if limits is not None:
+            low, high = limits
+            return max(.6, size * (low + (high - low) * _press(pressure, self.press_curve)) / 100)
         # min_size 留 8% 的活动余量：即使被设成 100%，压感也还有点用，
         # 不会出现「明明勾了压感却画出来一样粗」的情况
         ms = min(self.min_size, 0.92)
@@ -1139,19 +1145,30 @@ class Stroke:
     """
 
     def __init__(self, doc, layer, brush: Brush, color: QColor, erase: bool = False,
-                 sym=None, preview: bool = False):
+                 sym=None, preview: bool = False, tablet: bool = False, tablet_size_range=None):
         self.doc = doc
         self.layer = layer
-        self.brush = brush.copy()
+        self.brush = brush = brush.copy()
+        if tablet:
+            brush._tablet_size_range = tablet_size_range
         self.color = QColor(color)
         self.erase = erase or self.brush.mode == "erase"
         self.sym = sym
+        self._tablet_pressure = tablet and (brush.pressure_size or brush.pressure_opacity)
+        self._anchor_pressure = 1.0
+        self._raw_pressure = 1.0
+        self._tablet_lift = None
+        self._pen_line = tablet and brush.pressure_size and brush.spacing <= .20 and (
+            brush.kind in _SMOOTH_TIP or brush.kind == "block")
+        self._tap_pressure = None
+        self._entry_distance = 0.
+        self._previous_input = 0.
         # 缩略图只关心最后一整笔，不需要每个 move 都合成一次；
         # 否则颗粒/图案笔刷会把同一块纹理重复算 60 遍。
         self.preview = preview
         # 默认沿用跨笔浓度上限；任何参数改变都必须换会话，不能把旧纹理重算成新笔。
         # build_up 每次从当前图层起步，只在一笔内封顶。
-        sig = (tuple(sorted(self.brush.as_dict().items())), self.color.rgba(), self.erase)
+        sig = (tuple(sorted(brush.as_dict().items())), self.color.rgba(), self.erase, brush._tablet_size_range)
         sess = getattr(doc, "_stroke_session", None)
         reuse = (not self.brush.build_up and sess is not None
                  and sess.get("layer") is layer and sess.get("sig") == sig)
@@ -1260,11 +1277,18 @@ class Stroke:
                              and brush.scatter_count == 1 and brush.spacing <= .04)
         self._last_block = None
 
+    def _tablet_stride(self, spacing, pressure):
+        if self._dense_tip and self.brush.pressure_size:
+            return min(self._dab_step, max(1, int(.10 * self.brush.diameter(pressure) / spacing)))
+        return self._dab_step
+
     def _stamp_spacing(self, pressure):
         spacing = self.brush.stamp_spacing(pressure)
         if self._swept_block:
             spacing = max(spacing, min(8., self.brush.diameter(pressure) * .10))
-        if self._dense_tip:
+        if self._tablet_pressure:
+            spacing *= self._tablet_stride(spacing, pressure)
+        elif self._dense_tip:
             spacing *= self._dab_step
         return spacing
 
@@ -1286,7 +1310,7 @@ class Stroke:
                         self._dir += turn * min(1, delta.manhattanLength() / 5)
             self._prev_pos = point
             angle = math.radians(brush.angle + brush.angle_follow * self._dir)
-            half = brush.diameter(max(.05, pressure)) / 2
+            half = brush.diameter(pressure if self._tablet_pressure else max(.05, pressure)) / 2
             u = QPointF(math.cos(angle) * half, math.sin(angle) * half)
             v = QPointF(-u.y(), u.x()) * brush.roundness
             corners = (point - u - v, point + u - v, point + u + v, point - u + v)
@@ -1394,7 +1418,8 @@ class Stroke:
                     self._path_pos = QPointF(pos)
                     self._dab_i += 1
                     # 低流量隔点时仍画第一个笔点。
-                    if not self._dense_tip and self._dab_step > 1 and (self._dab_i - 1) % self._dab_step:
+                    if (not self._tablet_pressure and not self._dense_tip and self._dab_step > 1
+                            and (self._dab_i - 1) % self._dab_step):
                         continue
                     self._dab(target, pos, pr)
         finally:
@@ -1473,7 +1498,7 @@ class Stroke:
         # 算出来的 alpha 会低到 QPainter 直接当 0，表现为「轻轻画完全不出墨」。
         # 这里给有效压力一个 10% 的地板，并给浓淡压感一个最小可见 alpha。
         p_eff = _clamp(pressure)
-        if b.pressure_size or b.pressure_opacity:
+        if (b.pressure_size or b.pressure_opacity) and not self._tablet_pressure:
             # 驱动刚接触时经常报 0 / 0.01：这里给一个「激活力」地板。
             # 以前是 0.02 —— 数位板轻压时只出 5% 的墨，屏幕上几乎看不见，
             # 就是用户说的「低力度按压画不出来」。抬到 0.05：轻压能画出可见的细线，
@@ -1483,7 +1508,7 @@ class Stroke:
         # 起笔渐细：前 taper 段里笔尖由细变粗，模仿笔锋
         if b.taper > 0.001:
             span = max(10.0, b.size * 3.0) * b.taper
-            d *= min(1.0, 0.18 + 0.82 * (self.travel / span))
+            d *= min(1.0, 0.18 + 0.82 * (self._path_length / span))
         count = max(1, min(12, int(b.scatter_count)))
         if b.kind in SPRAY_KINDS:
             # 密度 50% = 原样；往右加副本（更密/更聚），往左减副本（更疏/更散）。
@@ -1501,7 +1526,9 @@ class Stroke:
                 dd *= 1.0 - b.size_jitter * random.random()
             if dd < 0.15:
                 continue
-            a = min(1.0, b.dab_alpha(p_eff, b.cover_ratio(p_eff, self._dab_step)))
+            stride = (self._tablet_stride(b.stamp_spacing(p_eff), p_eff)
+                      if self._tablet_pressure else self._dab_step)
+            a = b.dab_alpha(p_eff, b.cover_ratio(p_eff, stride))
             if b.pressure_opacity:
                 # 轻触 / 驱动掉帧也要留一点可见的墨；不然 alpha 会被量化成 0。
                 # 地板给小一点，浓淡压感才有足够的层次。
@@ -1748,6 +1775,8 @@ class Stroke:
         a = self._anchor if self._anchor is not None else p0
         m = QPointF((p0.x() + p1.x()) / 2.0, (p0.y() + p1.y()) / 2.0)
         pr0 = self.last_p
+        midpoint_pressure = (pr0 + pr1) * .5
+        start_pressure = self._anchor_pressure
         # 二次贝塞尔的参数 u 和**弧长**不成正比：输入间距不均（手快时一跳几十像素）
         # 时，按 u 平均取点会让笔点一头密一头疏 —— 笔迹上就是一串明暗相间的珠子
         # （用户反馈的「细笔 + 低硬度 → 一点一点」）。
@@ -1786,12 +1815,19 @@ class Stroke:
             iu = 1.0 - u
             x = iu * iu * a.x() + 2 * u * iu * p0.x() + u * u * m.x()
             y = iu * iu * a.y() + 2 * u * iu * p0.y() + u * u * m.y()
-            out.append((QPointF(x, y), pr0 + (pr1 - pr0) * u))
+            if self._tablet_pressure:
+                # Pressure follows the same curve as position, including the shared midpoint.
+                pr = iu * iu * start_pressure + 2 * u * iu * pr0 + u * u * midpoint_pressure
+                step = self._stamp_spacing(pr)
+            else:
+                pr = pr0 + (pr1 - pr0) * u
+            out.append((QPointF(x, y), pr))
             dist += step
             guard += 1
         self._carry = max(0.0, dist - approx)
         self.travel += approx
         self._anchor = m
+        self._anchor_pressure = midpoint_pressure
         return out
 
     def _line_to(self, p1: QPointF, pr: float):
@@ -1805,13 +1841,20 @@ class Stroke:
         guard = 0
         while dist <= d and guard < 4000:
             u = dist / d
+            pressure = pr
+            if self._tablet_pressure:
+                pressure = self._anchor_pressure + (pr - self._anchor_pressure) * u
+                if pressure <= 0.0:
+                    break
+                step = self._stamp_spacing(pressure)
             out.append((QPointF(p0.x() + (p1.x() - p0.x()) * u,
-                                p0.y() + (p1.y() - p0.y()) * u), pr))
+                                p0.y() + (p1.y() - p0.y()) * u), pressure))
             dist += step
             guard += 1
         self._carry = max(0.0, dist - d)
         self.travel += d
         self._anchor = QPointF(p1)
+        self._anchor_pressure = pr
         return out
 
     def _stabilized(self, pos: QPointF) -> QPointF:
@@ -2113,7 +2156,17 @@ class Stroke:
                 or (b.scatter_axis != "both" and b.kind not in SPRAY_KINDS and b.scatter > 0))
 
     def begin(self, pos: QPointF, pressure: float) -> QRect:
+        if self._tablet_pressure and pressure <= 0:
+            return QRect()
         p = QPointF(pos)
+        self._previous_input = pressure
+        if self._pen_line and pressure > .18 and self.brush.diameter(pressure) > 3:
+            # Some drivers jump straight to a firm pressure on contact. Defer the
+            # full-sized dot until a tap is known; a moving stroke enters gradually.
+            self._tap_pressure = pressure
+            self._entry_distance = min(24., self.brush.diameter(pressure) * .6)
+            self._entry_span = self._entry_distance
+            pressure = .012
         self.smooth = QPointF(p)
         self._anchor = QPointF(p)
         self._stab = QPointF(p)
@@ -2122,9 +2175,10 @@ class Stroke:
         self._t_last = None
         self.last_raw = QPointF(p)
         self.last_p = pressure
+        self._anchor_pressure = self._raw_pressure = pressure
         self._carry = 0.0
         self._prev_pos = QPointF(p)      # 让第一颗笔点也能算出运笔方向
-        if self._needs_dir():
+        if self._needs_dir() or self._tap_pressure is not None:
             # 扁笔 / 方头笔的第一颗笔点还不知道往哪走，先攒着：
             # 立刻画的话会按「笔刷默认角度」印一个方块，笔画头上就多一个
             # 方向不对的小尾巴（方头马克笔上下画时最明显）。
@@ -2140,9 +2194,19 @@ class Stroke:
     def move(self, pos: QPointF, pressure: float) -> QRect:
         if not self.active:
             return QRect()
+        if self._tablet_pressure:
+            if pressure <= 0:
+                if self.last_raw is not None and self._tablet_lift is None:
+                    self._tablet_lift = (QPointF(pos), 0.0)
+                return QRect()
+            self._tablet_lift = None
         if self.smooth is None:
             return self.begin(pos, pressure)
-        self.last_raw = QPointF(pos)
+        if self._tap_pressure is not None:
+            self._tap_pressure = max(self._tap_pressure, pressure)
+        if not self._tablet_pressure or _dist(self.last_raw, pos) >= .15:
+            self.last_raw = QPointF(pos)
+            self._raw_pressure = pressure
         tgt = self._stabilized(pos)
         if self._pending_first is not None:
             p0, pr0 = self._pending_first
@@ -2150,6 +2214,7 @@ class Stroke:
             if math.hypot(direction.x(), direction.y()) < max(.7, min(3, self.brush.size * .08)):
                 return QRect()
             self._pending_first = None
+            self._tap_pressure = None
             self._dir = self._dir_smooth = math.degrees(math.atan2(direction.y(), direction.x()))
             self._stamp([(p0, pr0)])
             self._carry = self._stamp_spacing(pr0)
@@ -2165,16 +2230,26 @@ class Stroke:
         segments = max(1, min(400, math.ceil(distance / max(4.0, self.brush.size * 1.2))))
         origin, initial_pressure = QPointF(cur), self.last_p
         pts = []
-        for segment in range(1, segments + 1):
-            u = segment / segments
+        fractions = (segment / segments for segment in range(1, segments + 1))
+        if self._entry_distance > 0 and distance > self._entry_distance:
+            # One fast input event may span hundreds of pixels. Finish the
+            # contact ramp at its physical length inside that event.
+            fractions = sorted({*fractions, self._entry_distance / distance})
+        for u in fractions:
             nxt = origin + (tgt - origin) * u
             next_pressure = initial_pressure + (pressure - initial_pressure) * u
+            if self._entry_distance > 0:
+                measured = self._previous_input + (pressure - self._previous_input) * u
+                remaining = max(0., self._entry_distance - distance * u)
+                next_pressure = measured - max(0., measured - .012) * remaining / self._entry_span
             self.smooth = cur
             pts.extend(self._curve_to(nxt, next_pressure))
             self.last_p = next_pressure
             cur = nxt
         self.smooth = QPointF(tgt)
-        self.last_p = pressure
+        if self._entry_distance > 0:
+            self._entry_distance = max(0., self._entry_distance - distance)
+        self._previous_input = pressure
         if pts:
             self._stamp(pts)
         return QRect() if self.preview else self._composite()
@@ -2189,20 +2264,22 @@ class Stroke:
             self.preview = was_preview
         return QRect() if was_preview else self._composite()
 
-    def _finish_tail(self, raw: QPointF):
+    def _finish_tail(self, raw: QPointF, pressure: float):
         # Continue the midpoint spline through the last input point before
         # closing its remaining half-segment.
         if self.smooth is not None and _dist(self.smooth, raw) > .15:
-            self._stamp(self._curve_to(raw, self.last_p))
+            self._stamp(self._curve_to(raw, pressure))
             self.smooth = QPointF(raw)
         if self._anchor is not None and _dist(self._anchor, raw) > .15:
-            self._stamp(self._line_to(raw, self.last_p))
+            self._stamp(self._line_to(raw, pressure))
 
-    def end(self):
+    def end(self, *, tablet_endpoint=None):
         if not self.active:
             return None
         if self._pending_first is not None:
             p0, pr0 = self._pending_first
+            if self._tap_pressure is not None:
+                pr0 = self._tap_pressure
             self._pending_first = None
             if self.last_raw is not None and _dist(p0, self.last_raw) >= .7:
                 direction = self.last_raw - p0
@@ -2211,7 +2288,33 @@ class Stroke:
             self._carry = self._stamp_spacing(pr0)
         raw = self.last_raw
         if raw is not None:
-            self._finish_tail(raw)
+            pressure = self._raw_pressure if self._tablet_pressure else self.last_p
+            if self._entry_distance > 0:
+                pressure = self.last_p
+            tablet_endpoint = self._tablet_lift or tablet_endpoint
+            if tablet_endpoint is not None and self._tablet_pressure:
+                endpoint, release_pressure = tablet_endpoint
+                # Drivers can report a far-away hover position with TabletRelease.
+                # Only use nearby release coordinates and never create a dab at zero pressure.
+                limit = max(3.0, min(12.0, self.brush.diameter(pressure) * .35))
+                distance = _dist(raw, endpoint)
+                if .15 < distance <= limit:
+                    if self._pen_line:
+                        # Share the falloff across the remaining spline, even
+                        # when the driver reports only a tiny last movement.
+                        span = max(3., self.brush.diameter(pressure) * .9)
+                        lift = min(pressure, release_pressure)
+                        pressure = lift + (pressure - lift) * min(1., distance / span)
+                    if self.smooth is not None and _dist(self.smooth, raw) > .15:
+                        self._stamp(self._curve_to(raw, pressure))
+                    self.smooth = raw
+                    self.last_p = pressure
+                    raw, pressure = endpoint, release_pressure
+                elif self._pen_line:
+                    # Retain the lift pressure if XY is unchanged or has already
+                    # jumped to a hover position. Never extend ink to that jump.
+                    pressure = min(pressure, release_pressure)
+            self._finish_tail(raw, pressure)
         final_damage = self._composite()
         wet_damage = self._apply_wet_final()
         if wet_damage is not None:
@@ -2372,8 +2475,13 @@ class LayerStrokes:
             self.changed_region |= damage
         return self.changed_region.boundingRect()
 
-    def end(self):
-        edits = [edit for stroke in self.strokes if (edit := stroke.end()) is not None]
+    def end(self, *, tablet_endpoint=None):
+        edits = []
+        for stroke in self.strokes:
+            edit = (stroke.end(tablet_endpoint=tablet_endpoint) if isinstance(stroke, Stroke)
+                    else stroke.end())
+            if edit is not None:
+                edits.append(edit)
         self.changed_region = QRegion()
         for edit in edits:
             self.changed_region |= getattr(edit, "region", QRegion(edit.rect))

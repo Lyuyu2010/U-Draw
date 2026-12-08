@@ -123,7 +123,7 @@ check("主窗口还在（没被关掉）", win.isVisible())
 
 # 8. 不做预加载
 check("没有预加载的备用窗口池", not hasattr(mw, "_WIN_POOL"))
-check("分栏样式窗口级一次下发", "QSplitter::handle" in (win.styleSheet() or ""))
+check("停靠区分隔条使用窗口主题", "MainWindow::separator" in (win.styleSheet() or ""))
 
 # 7. 标题栏停靠：独立窗口 → 主窗口
 if sub is not None:

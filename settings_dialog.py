@@ -121,7 +121,8 @@ class SettingsDialog(QDialog):
         self.pages = QStackedWidget()
         for label, make_page in (("外观", self._appearance), ("工具栏", self._tools),
                                  ("快捷键", self._shortcuts), ("保存", self._saving),
-                                 ("撤销", self._undo), ("性能", self._performance)):
+                                 ("撤销", self._undo), ("性能", self._performance),
+                                 ("数位板", self._tablet)):
             item = QListWidgetItem(label)
             item.setSizeHint(QSize(0, 34))
             self.navigation.addItem(item)
@@ -157,6 +158,17 @@ class SettingsDialog(QDialog):
         if index >= 0:
             self.heading.setText(self.navigation.item(index).text())
             self.pages.setCurrentIndex(index)
+            if self.pages.currentWidget() is self.tablet_host and self.tablet_controls is None:
+                from tablet_settings import TabletSettings
+                self.tablet_controls = TabletSettings(self.prefs.tablet, self.tablet_host)
+                self.tablet_host.layout().addWidget(self.tablet_controls)
+
+    def _tablet(self):
+        self.tablet_controls = None
+        self.tablet_host = QWidget()
+        layout = QVBoxLayout(self.tablet_host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        return self.tablet_host
 
     @staticmethod
     def _form(page):
@@ -396,6 +408,8 @@ class SettingsDialog(QDialog):
                 used[key] = name
                 mapping[name].append(key)
         self.prefs.appearance = self.theme.currentData()
+        if self.tablet_controls is not None:
+            self.prefs.tablet = self.tablet_controls.profile
         self.prefs.color_picker = self.picker.currentData()
         self.prefs.gpu_canvas = bool(self.gpu.currentData())
         self.prefs.canvas_refresh = self.refresh.currentData()

@@ -22,6 +22,7 @@ from project_format import PROJECT_SUFFIXES
 import text_tool
 import fonts as fontlib
 from theme import C
+from tablet_profile import TabletProfile
 from retouch_tools import LOCAL_RETOUCH_TOOLS, RETOUCH_TOOLS, LiquifyStroke, SharpenStroke
 
 MIN_ZOOM, MAX_ZOOM = 0.005, 32.0
@@ -136,6 +137,8 @@ class Canvas(QWidget):
         self._inside = False
         self._pressure = 1.0
         self._last_pressure = 1.0
+        self._tablet_contact = False
+        self.tablet_profile = TabletProfile()
         self._tablet_last = None
         self._tablet_time = 0.0
         self._tablet_erase = False
@@ -1299,7 +1302,7 @@ class Canvas(QWidget):
             return
         preview = (not self._inside and
                    time.monotonic() < getattr(self, "_range_preview_until", 0.0))
-        if self.temporary_eyedropper or (not self._inside and not preview):
+        if self.temporary_eyedropper or self._panning or self._space or (not self._inside and not preview):
             return
         if self.tool in LOCAL_RETOUCH_TOOLS or self.tool == "selection_brush":
             if self._inside and not self._panning:
@@ -1319,7 +1322,11 @@ class Canvas(QWidget):
             self._draw_pixel_cursor(p)
             return
         b = self.active_brush()
-        d = b.diameter(self._pressure if self.tool != "eraser" else 1.0) * self.zoom
+        pen = self.pressure_source == "tablet"
+        pressure = self._pressure
+        if (pen and not self._tablet_contact) or (not pen and self.tool == "eraser"):
+            pressure = 1.
+        d = b.diameter(pressure, self.tablet_profile.size_range if pen else None) * self.zoom
         if d < 2:
             d = 2
         range_d = 0.0
@@ -1469,7 +1476,7 @@ class Canvas(QWidget):
         return ("marquee", "ellipse", "lasso", "selection_brush")
 
     def pointer_down(self, pos: QPointF, pressure: float, button=Qt.LeftButton,
-                     mods=Qt.NoModifier):
+                     mods=Qt.NoModifier, *, tablet=False):
         self.setFocus()
         # 滤镜预览中：只有「会改动内容」的操作才拦（落笔 / 填充 / 选色之外的工具）。
         # 平移画布（空格拖、中键、抓手）和吸管不该弹框 —— 用户只是想看看别处。
@@ -1593,7 +1600,9 @@ class Canvas(QWidget):
                     strokes.append(PixelStroke(self.doc, target, int(round(brush.size)),
                                                color, erase, self.symmetry))
                 else:
-                    strokes.append(Stroke(self.doc, target, brush, color, erase=erase, sym=self.symmetry))
+                    strokes.append(Stroke(self.doc, target, brush, color, erase=erase,
+                                          sym=self.symmetry, tablet=tablet,
+                                          tablet_size_range=self.tablet_profile.size_range))
             self._stroke = strokes[0] if len(strokes) == 1 else LayerStrokes(strokes)
             r = self._stroke.begin(self.screen_to_doc(pos), pressure)
             if not r.isEmpty() and not self.uses_pixel_pen():
@@ -1610,7 +1619,11 @@ class Canvas(QWidget):
                 return
             self._stroke_pending = None
             self._stroke_timer.stop()
-            self._smudge = SmudgeStroke(self.doc, layer, self.active_brush(),
+            brush = self.active_brush()
+            if tablet and self.tablet_profile.size_range is not None:
+                brush = brush.copy()
+                brush._tablet_size_range = self.tablet_profile.size_range
+            self._smudge = SmudgeStroke(self.doc, layer, brush,
                                         self.smudge_strength, self.symmetry,
                                         foreground=self.color if self.smudge_finger else None)
             r = self._smudge.begin(self.screen_to_doc(pos), pressure)
@@ -1851,7 +1864,7 @@ class Canvas(QWidget):
             self.historyChanged.emit()
             self.docChanged.emit()
 
-    def pointer_up(self):
+    def pointer_up(self, *, tablet_endpoint=None):
         if self._retouch is not None and not self._panning:
             self.finish_retouch()
             return
@@ -1897,7 +1910,9 @@ class Canvas(QWidget):
         if self._stroke is not None:
             self._flush_stroke_move()
             self._stroke_timer.stop()
-            edit = self._stroke.end()
+            edit = (self._stroke.end(tablet_endpoint=tablet_endpoint)
+                    if tablet_endpoint is not None and isinstance(self._stroke, (Stroke, LayerStrokes))
+                    else self._stroke.end())
             damage = self._stroke.changed_region
             self._stroke = None
             if edit is not None:
@@ -2644,6 +2659,9 @@ class Canvas(QWidget):
     def _mark_inside(self, v: bool):
         if self._inside != v:
             self._inside = v
+            self._cursor_shape = self._cursor_key = None
+            if not v:
+                self._sym_hot = False
             self._prev_cursor = QRegion()      # 进出画布时光标圈整块重画，旧位置作废
             if self.tool in ("brush", "eraser", "smudge"):
                 self.update()
@@ -2658,16 +2676,17 @@ class Canvas(QWidget):
         if self.temporary_eyedropper and not self._panning:
             want = Qt.CrossCursor
         elif self._tf is not None:
-            return                  # 变换模式下由 _tf_apply_cursor 按落点给光标
+            self._tf_apply_cursor(self._mouse)
+            return
         elif self._panning or self._sym_drag:
             want = Qt.ClosedHandCursor
-        elif self._sym_hot and not self.symmetry.get("locked", False):
+        elif self._space or (self._sym_hot and not self.symmetry.get("locked", False)):
             # 固定状态下哪怕 _sym_hot 还是旧的 True，也不能给手形光标
             want = Qt.OpenHandCursor
         else:
             want = self._tool_cursor()
         key = self._cur_key(want)
-        if getattr(self, "_cursor_shape", None) != key:
+        if getattr(self, "_cursor_shape", None) != key or self.cursor().shape() != want:
             self._cursor_shape = key
             self.setCursor(want)
 
@@ -2695,7 +2714,9 @@ class Canvas(QWidget):
         self.update()
 
     def enterEvent(self, e):
+        self._mouse = QPointF(e.position())
         self._mark_inside(True)
+        self._cursor_shape = self._cursor_key = None
         self._sync_cursor()
         if not self._hover_watch.isActive():
             self._hover_watch.start()
@@ -2710,12 +2731,13 @@ class Canvas(QWidget):
         self.update()
         super().leaveEvent(e)
 
-    def _mouse_shadowed(self) -> bool:
+    def _mouse_shadowed(self, event) -> bool:
         """数位板工作时，部分驱动会同时补发鼠标事件，这里屏蔽，避免双重描边。"""
-        return (time.monotonic() - self._tablet_time) < 0.35
+        return self._tablet_contact or (event.source() != Qt.MouseEventNotSynthesized
+                                        and time.monotonic() - self._tablet_time < .35)
 
     def mousePressEvent(self, e):
-        if self._mouse_shadowed() and e.button() == Qt.LeftButton:
+        if self._mouse_shadowed(e) and e.button() == Qt.LeftButton:
             return
         self.pressure_source = "mouse"
         self.pointer_down(QPointF(e.position()), self._pressure_for_mouse(QPointF(e.position())),
@@ -2723,10 +2745,9 @@ class Canvas(QWidget):
 
     def mouseMoveEvent(self, e):
         self._hover_pos = QPointF(e.position())     # 缩放时以它为锚点
-        if self._mouse_shadowed() and self._stroke is None:
+        if self._mouse_shadowed(e):
             return
-        if not self._mouse_shadowed():
-            self.pressure_source = "mouse"
+        self.pressure_source = "mouse"
         self.pointer_move(QPointF(e.position()), self._pressure_for_mouse(QPointF(e.position())))
 
     def mouseDoubleClickEvent(self, e):
@@ -2737,6 +2758,8 @@ class Canvas(QWidget):
         super().mouseDoubleClickEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._mouse_shadowed(e):
+            return
         if (e.button() == Qt.LeftButton and (self._stroke is not None or self._sel_start is not None)
                 and (e.position() - self._mouse).manhattanLength() >= .25):
             self.pointer_move(e.position(), self._pressure_for_mouse(e.position()))
@@ -2748,30 +2771,47 @@ class Canvas(QWidget):
         self.pressure_source = "tablet"
         pos = QPointF(e.position())
         # 数位板不走 enterEvent：这里手动补上「在画布内」和光标形状
+        self._mark_inside(self.rect().contains(pos.toPoint()))
         self._sync_cursor()
         self._last_ptr = time.monotonic()
         if not self._hover_watch.isActive():
             self._hover_watch.start()
-        self._inside = self.rect().contains(QPoint(int(pos.x()), int(pos.y())))
-        # 压力：抬笔前驱动会连续报 0，之前遇到 0 就当成「没压感」按 1.0 画，
-        # 结果笔迹末端会突然冒出一个满径的墨团。这里保留上一帧的真实压力。
-        raw = float(e.pressure())
-        if raw > 0.0005:
-            self._last_pressure = raw
-        self._pressure = raw if raw > 0.0005 else self._last_pressure
+        pressure = self.tablet_profile.contact_pressure(e.pressure())
+        if t == QEvent.TabletPress:
+            self._tablet_contact = True
+            self._last_pressure = pressure
+        elif pressure > 0 and t == QEvent.TabletMove:
+            self._last_pressure = pressure
+        self._pressure = pressure
         if t == QEvent.TabletPress:
             self._tablet_erase = self._eraser_tip(e)
             if self._tablet_erase and self.tool not in ("brush", "eraser", "smudge"):
                 self.set_tool("eraser")
-            self.pointer_down(pos, self._pressure, Qt.LeftButton, e.modifiers())
+            self.pointer_down(pos, pressure, Qt.LeftButton, e.modifiers(), tablet=True)
         elif t == QEvent.TabletMove:
-            self.pointer_move(pos, self._pressure)
+            if self._smudge is not None or self._retouch is not None:
+                pressure = self._last_pressure
+            self.pointer_move(pos, pressure)
+            if not self._tablet_contact and e.buttons() == Qt.NoButton:
+                # Let Qt update the native widget under the pen, including splitter
+                # handles. Its synthesized mouse move is already filtered above.
+                e.ignore()
+                return
         elif t == QEvent.TabletRelease:
-            if ((self._stroke is not None or self._sel_start is not None)
+            brush = self.active_brush()
+            if (isinstance(self._stroke, (Stroke, LayerStrokes)) and not self.uses_pixel_pen()
+                    and (brush.pressure_size or brush.pressure_opacity)):
+                self.pointer_up(tablet_endpoint=(self.screen_to_doc(pos), pressure))
+            else:
+                if ((self._stroke is not None or self._sel_start is not None)
                     and (pos - self._mouse).manhattanLength() >= .25):
-                self.pointer_move(pos, self._pressure)
-            self.pointer_up()
+                    self.pointer_move(pos, self._last_pressure)
+                self.pointer_up()
+            self._pressure = pressure
+            self.pressureChanged.emit(pressure)
             self._tablet_erase = False
+            self._tablet_contact = False
+            self.refresh_brush_cursor()
         e.accept()
 
     @staticmethod

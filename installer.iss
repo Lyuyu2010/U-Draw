@@ -84,3 +84,19 @@ Name: "{autodesktop}\U Draw"; Filename: "{app}\U Draw.exe"; WorkingDir: "{app}";
 
 [Run]
 Filename: "{app}\U Draw.exe"; Description: "立即启动 U Draw"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: files; Name: "{app}\workspace-install.stamp"
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Stamp: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    Stamp := GetDateTimeString('yyyymmddhhnnss', '', '') + '-' + IntToStr(Random(1000000));
+    if not SaveStringToFile(ExpandConstant('{app}\workspace-install.stamp'), Stamp, False) then
+      Log('Could not write the workspace initialization stamp.');
+  end;
+end;

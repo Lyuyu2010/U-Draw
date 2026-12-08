@@ -78,6 +78,11 @@ def run_check(out_path: str) -> int:
     # Qt 自带中文包 + 自绘弹窗能建出来（单文件包里最容易漏这两样）
     from PySide6.QtWidgets import QApplication as _QApp
     _app = _QApp.instance() or _QApp([])
+    from settings_dialog import SettingsDialog
+    tablet_settings = SettingsDialog(Preferences())
+    tablet_settings.navigation.setCurrentItem(tablet_settings.navigation.findItems("数位板", Qt.MatchExactly)[0])
+    lines.append("tablet_calibration=%s" % (tablet_settings.tablet_controls.pad is not None))
+    tablet_settings.reject()
     lines.append("zh_translator=%s" % bool(install_qt_chinese(_app)))
     import dialogs as _dlg
     _d = _dlg.MessageDialog(None, "自检", "对话框模块可用",
@@ -167,11 +172,14 @@ def run_check(out_path: str) -> int:
     lines.append("bg_lock=%s auto_layer=%s" % (_blank.layers[0].locked,
                                                len(_blank.layers) == 2))
 
-    # v2.2.0：工作区可拖 + 色板放大 + 面板自带滚动
+    # 工作区与色板
     from panels import Section as _Sec, SwatchGrid as _SG
     _sg = _SG()
-    lines.append("splits=%d swatch=%dx%d/%dpx section_scroll=%s" % (
-        len(_MW.SPLIT_KEYS), _sg.COLS, _sg.ROWS, _sg.height(),
+    _workspace = _MW()
+    _dock = _workspace.workspace_docks["color"]
+    _dock.setFloating(True)
+    lines.append("workspace_docks=%d floating=%s swatch=%dx%d/%dpx section_scroll=%s" % (
+        len(_workspace.workspace_docks), _dock.isFloating(), _sg.COLS, _sg.ROWS, _sg.height(),
         getattr(_Sec("x", None, scroll=True), "_scroll", None) is not None))
 
     # v2.3.0：缩放跟随鼠标 + 铺满画布的色块吸附

@@ -20,6 +20,7 @@ from core import (
 )
 from special_tips import MASK_KINDS
 from theme import C, bind_style
+from tablet_profile import TabletProfile
 
 
 class NoWheelSpin(QDoubleSpinBox):
@@ -80,10 +81,16 @@ class NoWheelCombo(QComboBox):
 
 
 class BrushTestPad(QWidget):
-    def __init__(self, editor):
-        super().__init__(editor)
-        self.editor = editor
-        self.setFixedSize(320, 152)
+    pressureRead = Signal(float, float)
+
+    def __init__(self, parent, brush, color, tablet_profile, mouse_pressure=None, size=(320, 152)):
+        super().__init__(parent)
+        self.brush = brush
+        self.color = color
+        self.tablet_profile = tablet_profile
+        self.mouse_pressure = mouse_pressure
+        self.pen_down = False
+        self.setFixedSize(*size)
         self.setCursor(Qt.CrossCursor)
         self.clear()
 
@@ -91,7 +98,7 @@ class BrushTestPad(QWidget):
         self.stroke = None
         self.doc = _PreviewDoc()
         self.doc._stroke_session = None
-        self.layer = brush_test_surface(self.width(), self.height(), self.editor.draft.mode)
+        self.layer = brush_test_surface(self.width(), self.height(), self.brush().mode)
         self.update()
 
     def paintEvent(self, event):
@@ -102,41 +109,48 @@ class BrushTestPad(QWidget):
         painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
         painter.end()
 
-    def _start(self, pos, pressure):
-        self.stroke = Stroke(self.doc, self.layer, self.editor.draft, self.editor.color)
+    def _start(self, pos, pressure, *, tablet=False):
+        self.stroke = Stroke(self.doc, self.layer, self.brush(), self.color(), tablet=tablet,
+                             tablet_size_range=self.tablet_profile().size_range)
         self.update(self.stroke.begin(pos, pressure))
 
     def _move(self, pos, pressure):
         if self.stroke is not None:
             self.update(self.stroke.move(pos, pressure))
 
-    def _finish(self):
+    def _finish(self, *, tablet_endpoint=None):
         if self.stroke is not None:
-            edit = self.stroke.end()
+            edit = self.stroke.end(tablet_endpoint=tablet_endpoint)
             self.stroke = None
             if edit is not None:
                 self.update(edit.rect)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._start(event.position(), self.editor.mouse_pressure.value() / 100)
+        if not self.pen_down and self.mouse_pressure and event.button() == Qt.LeftButton:
+            self._start(event.position(), self.mouse_pressure())
             event.accept()
 
     def mouseMoveEvent(self, event):
-        self._move(event.position(), self.editor.mouse_pressure.value() / 100)
+        if not self.pen_down and self.mouse_pressure:
+            self._move(event.position(), self.mouse_pressure())
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if not self.pen_down and self.mouse_pressure and event.button() == Qt.LeftButton:
             self._finish()
             event.accept()
 
     def tabletEvent(self, event):
+        raw = event.pressure()
+        mapped = self.tablet_profile().contact_pressure(raw)
+        self.pressureRead.emit(raw, mapped)
         if event.type() == QEvent.Type.TabletPress:
-            self._start(event.position(), event.pressure())
-        elif event.type() == QEvent.Type.TabletMove:
-            self._move(event.position(), event.pressure())
+            self.pen_down = True
+            self._start(event.position(), mapped, tablet=True)
+        elif event.type() == QEvent.Type.TabletMove and self.pen_down:
+            self._move(event.position(), mapped)
         elif event.type() == QEvent.Type.TabletRelease:
-            self._finish()
+            self._finish(tablet_endpoint=(event.position(), mapped))
+            self.pen_down = False
         event.accept()
 
 
@@ -296,7 +310,10 @@ class BrushStudio(QDialog):
         clear = QPushButton("清空")
         drawing_title.addWidget(clear)
         preview.addLayout(drawing_title)
-        self.pad = BrushTestPad(self)
+        prefs = getattr(parent.window(), "preferences", None) if parent is not None else None
+        profile = getattr(prefs, "tablet", TabletProfile())
+        self.pad = BrushTestPad(self, lambda: self.draft, lambda: self.color, lambda: profile,
+                                lambda: self.mouse_pressure.value() / 100)
         clear.clicked.connect(self.pad.clear)
         preview.addWidget(self.pad)
         pressure = QHBoxLayout()

@@ -77,6 +77,7 @@ class Section(QFrame):
         self.chev.clicked.connect(self.toggle_collapsed)
         hl.addWidget(self.chev)
         self._collapsed = False
+        self.external_header = False
         self._min_h = 30              # 展开时的最小高度（折叠时会临时压到 25）
         self._hint_h = 200            # 展开时的大致高度（折叠后 sizeHint 量不出来）
         self._hint_real = False       # _hint_h 是不是按屏幕上的真实高度记下来的
@@ -130,8 +131,9 @@ class Section(QFrame):
         # 注意 min 和 max 必须一起改，否则 min(30) > max(25) 会让分栏算出
         # 「每栏 30 但内容只画 25」，看起来就像两块面板叠在一起。
         if self._collapsed:
-            self.setMinimumHeight(25)
-            self.setMaximumHeight(25)
+            collapsed_height = 1 if self.external_header else 25
+            self.setMinimumHeight(collapsed_height)
+            self.setMaximumHeight(collapsed_height)
         else:
             self.setMinimumHeight(self._min_h)
             self.setMaximumHeight(16777215)
@@ -1594,6 +1596,9 @@ class PresetBar(Section):
         is_favorite = key in set(self.panel.meta.get("favorites") or [])
         edit = menu.addAction("编辑画笔…")
         edit.triggered.connect(lambda: self.panel.open_studio(chip.idx))
+        reset = menu.addAction("重置画笔参数…")
+        reset.setEnabled(builtin_origin(b) in brushes.BUILTIN)
+        reset.triggered.connect(lambda: self.panel.reset_preset(chip.idx))
         act = menu.addAction("从常用移除" if is_favorite else "添加到常用")
         act.triggered.connect(lambda: self.panel.toggle_favorite(chip.idx))
         # 只在这支笔确实在「最近使用」里时才给这一项
@@ -1876,7 +1881,7 @@ class BrushPanel(Section):
         bind_style(b_reset, lambda: (f"QToolButton {{ border: none; background: transparent; color: {C.TEXT_FAINT}; "
             "font-size: 9px; padding: 0 2px; }"
             f"QToolButton:hover {{ color: {C.TEXT}; }}"))
-        b_reset.clicked.connect(self.reset_preset)
+        b_reset.clicked.connect(lambda: self.reset_preset())
         self.head_extra.addWidget(b_reset)
         self.reset_button = b_reset
         studio = QToolButton()
@@ -2115,7 +2120,7 @@ class BrushPanel(Section):
         return saved
 
     def select_for_paint(self, idx, remember=True):
-        window = self.window()
+        window = getattr(self, "editor", None) or self.window()
         rail = getattr(window, "rail", None)
         if rail is not None and getattr(window, "current_tool", "brush") != "brush":
             rail.select("brush")
@@ -2327,9 +2332,9 @@ class BrushPanel(Section):
         if not create and not 0 <= index < len(self.presets):
             return
         source = Brush(name="自定义画笔", group=USER_GROUP) if create else self.presets[index]
-        window = self.window()
+        window = getattr(self, "editor", None) or self.window()
         color = QColor(getattr(getattr(window, "canvas", None), "color", QColor("#202020")))
-        dlg = BrushStudio(source, color, self.GROUPS, _PARAM_TIPS, create, self,
+        dlg = BrushStudio(source, color, self.GROUPS, _PARAM_TIPS, create, window,
                           categories=(*brushes.GROUPS, *self.groups()))
         result = dlg.exec()
         draft = dlg.draft
@@ -2415,13 +2420,13 @@ class BrushPanel(Section):
         if self._save():
             self.hint("已删除")
 
-    def reset_preset(self):
-        if not self.presets:
+    def reset_preset(self, idx=None):
+        idx = self.current if idx is None else idx
+        if not 0 <= idx < len(self.presets):
             return
-        cur = self.presets[self.current]
+        cur = self.presets[idx]
         name, group = cur.name, cur.group
-        origin = builtin_origin(cur) or cur.name
-        default = brushes.BUILTIN.get(origin) if builtin_origin(cur) else None
+        default = brushes.BUILTIN.get(builtin_origin(cur))
         if default is None:
             dialogs.tell(
                 self, "重置画笔",
@@ -2439,7 +2444,11 @@ class BrushPanel(Section):
         # 只复位参数：名字 / 分类是用户自己定的，别一起改回去
         cur.name = name
         cur.group = group
-        self.select_index(self.current, remember=False)      # 复位参数，不重排历史
+        if idx == self.current:
+            self.select_index(idx, remember=False)
+        else:
+            self.presetChanged.emit()
+        self._refresh_bar()
         if self._save():
             self.hint(f"「{cur.name}」已恢复默认设置")
 
@@ -3215,7 +3224,7 @@ class LayersPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        top = Section("图层")
+        top = self.header_section = Section("图层")
         # 洋葱皮：多层文档里专注当前这一层，其余层压暗（纯显示，不影响导出）
         self.onion_btn = QToolButton()
         self.onion_btn.setFixedSize(20, 20)
