@@ -95,7 +95,7 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    Stamp := GetDateTimeString('yyyymmddhhnnss', '', '') + '-' + IntToStr(Random(1000000));
+    Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0) + '-' + IntToStr(Random(1000000));
     if not SaveStringToFile(ExpandConstant('{app}\workspace-install.stamp'), Stamp, False) then
       Log('Could not write the workspace initialization stamp.');
   end;
