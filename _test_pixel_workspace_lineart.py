@@ -21,8 +21,7 @@ app.processEvents()
 canvas = window.canvas
 original = window.doc
 window.rail.select("smudge")
-presets = window.workspace_docks["presets"]
-original_presets_height = presets.height()
+original_panels = window.canvas_split.sizes()
 doc = Document(24, 24, QColor("transparent"), pixel_art=True)
 window._add_doc(doc)
 app.processEvents()
@@ -32,7 +31,7 @@ assert window.rail.buttons["text"].isHidden() and window.rail.buttons["smudge"].
 for key in (Qt.Key_S, Qt.Key_T):
     QTest.keyClick(canvas, key)
     assert window.current_tool == "brush"
-assert presets.isHidden()
+assert window.canvas_split.sizes()[1] == 0
 assert window.rotation_slider.isVisible() and window.options_bar.isAncestorOf(window.rotation_slider)
 assert not window.rotation_bar.findChildren(QToolButton)
 assert not window.rotation_bar.findChildren(QSpinBox)
@@ -65,9 +64,10 @@ QTest.keyClick(canvas, Qt.Key_0, Qt.AltModifier)
 assert slider.value() == 0
 window._switch_doc(window.docs.index(original))
 app.processEvents()
-assert not presets.isHidden() and not window.workspace_docks["parameters"].isHidden()
+assert not window.preset_bar.isHidden() and window.inspector_tabs.isTabVisible(
+    window.inspector_pages.indexOf(window.brush_panel))
 assert not window.rail.buttons["smudge"].isHidden() and window.current_tool == "smudge"
-assert abs(presets.height() - original_presets_height) <= 3
+assert abs(window.canvas_split.sizes()[1] - original_panels[1]) <= 3
 window._switch_doc(window.docs.index(doc))
 print("OK drag rotation, Alt+wheel, one step setting, and per-mode panels")
 

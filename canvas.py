@@ -76,6 +76,7 @@ class Canvas(QWidget):
     transformChanged = Signal(bool)
     layerPicked = Signal(int, int)      # (图层索引, 修饰键)
     symmetryChanged = Signal()
+    symmetryPickCancelled = Signal()
     textCommitted = Signal(str, int)    # 文字落定后带上它的名字和下标
     canvasTouched = Signal()            # 在画布上开始操作了（图层面板据此取消文字选中）
     filesDropped = Signal(list, QPointF)  # 从外面拖进来的图片（路径列表, 落点文档坐标）
@@ -343,6 +344,7 @@ class Canvas(QWidget):
 
     # ------------------------------------------------------------ 状态
     def set_document(self, doc: Document, fit: bool = True):
+        self.cancel_symmetry_pick()
         self.finish_retouch()
         self.commit_float()
         self.commit_transform()
@@ -1084,6 +1086,22 @@ class Canvas(QWidget):
         c = self.doc_to_screen(QPointF(sym["cx"], sym["cy"]))
         return math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= 11.0
 
+    def refresh_symmetry_cursor(self):
+        self._sym_hot = self._inside and not self.pick_symmetry and self._sym_handle_hit(self._mouse)
+        self._sync_cursor()
+        self.update()
+
+    def set_symmetry_picking(self, enabled):
+        self.pick_symmetry = enabled
+        self.refresh_symmetry_cursor()
+
+    def cancel_symmetry_pick(self):
+        if not self.pick_symmetry:
+            return False
+        self.set_symmetry_picking(False)
+        self.symmetryPickCancelled.emit()
+        return True
+
     def set_temporary_eyedropper(self, enabled):
         self.temporary_eyedropper = enabled
         self._cursor_shape = self._cursor_key = None
@@ -1302,7 +1320,7 @@ class Canvas(QWidget):
             return
         preview = (not self._inside and
                    time.monotonic() < getattr(self, "_range_preview_until", 0.0))
-        if self.temporary_eyedropper or self._panning or self._space or (not self._inside and not preview):
+        if self.pick_symmetry or self.temporary_eyedropper or self._panning or self._space or (not self._inside and not preview):
             return
         if self.tool in LOCAL_RETOUCH_TOOLS or self.tool == "selection_brush":
             if self._inside and not self._panning:
@@ -1530,18 +1548,17 @@ class Canvas(QWidget):
         if button == Qt.RightButton:
             return
 
-        if self.tool in LOCAL_RETOUCH_TOOLS and not self._tablet_erase:
-            self._begin_retouch(pos, pressure)
-            return
-
-        # 「设置对称轴心」模式：下一次点击就落在哪儿算哪儿
         if self.pick_symmetry:
             d = self.screen_to_doc(pos)
-            self.symmetry["cx"] = d.x()
-            self.symmetry["cy"] = d.y()
-            self.pick_symmetry = False
-            self.symmetryChanged.emit()
-            self.update()
+            if button == Qt.LeftButton and QRectF(0, 0, self.doc.w, self.doc.h).contains(d):
+                self.symmetry["cx"] = d.x()
+                self.symmetry["cy"] = d.y()
+                self.set_symmetry_picking(False)
+                self.symmetryChanged.emit()
+            return
+
+        if self.tool in LOCAL_RETOUCH_TOOLS and not self._tablet_erase:
+            self._begin_retouch(pos, pressure)
             return
 
         if self.tool == "text":
@@ -2680,8 +2697,12 @@ class Canvas(QWidget):
             return
         elif self._panning or self._sym_drag:
             want = Qt.ClosedHandCursor
-        elif self._space or (self._sym_hot and not self.symmetry.get("locked", False)):
+        elif self._space:
             # 固定状态下哪怕 _sym_hot 还是旧的 True，也不能给手形光标
+            want = Qt.OpenHandCursor
+        elif self.pick_symmetry:
+            want = Qt.CrossCursor
+        elif self._sym_hot and not self.symmetry.get("locked", False):
             want = Qt.OpenHandCursor
         else:
             want = self._tool_cursor()
@@ -2907,6 +2928,9 @@ class Canvas(QWidget):
             self.set_zoom(self.zoom * factor, pos)
 
     def keyPressEvent(self, e: QKeyEvent):
+        if e.key() == Qt.Key_Escape and self.cancel_symmetry_pick():
+            e.accept()
+            return
         if e.key() == Qt.Key_Escape and self._retouch is not None:
             self.finish_retouch(cancel=True)
             e.accept()

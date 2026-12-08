@@ -77,7 +77,6 @@ class Section(QFrame):
         self.chev.clicked.connect(self.toggle_collapsed)
         hl.addWidget(self.chev)
         self._collapsed = False
-        self.external_header = False
         self._min_h = 30              # 展开时的最小高度（折叠时会临时压到 25）
         self._hint_h = 200            # 展开时的大致高度（折叠后 sizeHint 量不出来）
         self._hint_real = False       # _hint_h 是不是按屏幕上的真实高度记下来的
@@ -131,9 +130,8 @@ class Section(QFrame):
         # 注意 min 和 max 必须一起改，否则 min(30) > max(25) 会让分栏算出
         # 「每栏 30 但内容只画 25」，看起来就像两块面板叠在一起。
         if self._collapsed:
-            collapsed_height = 1 if self.external_header else 25
-            self.setMinimumHeight(collapsed_height)
-            self.setMaximumHeight(collapsed_height)
+            self.setMinimumHeight(25)
+            self.setMaximumHeight(25)
         else:
             self.setMinimumHeight(self._min_h)
             self.setMaximumHeight(16777215)
@@ -2120,7 +2118,7 @@ class BrushPanel(Section):
         return saved
 
     def select_for_paint(self, idx, remember=True):
-        window = getattr(self, "editor", None) or self.window()
+        window = self.window()
         rail = getattr(window, "rail", None)
         if rail is not None and getattr(window, "current_tool", "brush") != "brush":
             rail.select("brush")
@@ -2332,9 +2330,9 @@ class BrushPanel(Section):
         if not create and not 0 <= index < len(self.presets):
             return
         source = Brush(name="自定义画笔", group=USER_GROUP) if create else self.presets[index]
-        window = getattr(self, "editor", None) or self.window()
+        window = self.window()
         color = QColor(getattr(getattr(window, "canvas", None), "color", QColor("#202020")))
-        dlg = BrushStudio(source, color, self.GROUPS, _PARAM_TIPS, create, window,
+        dlg = BrushStudio(source, color, self.GROUPS, _PARAM_TIPS, create, self,
                           categories=(*brushes.GROUPS, *self.groups()))
         result = dlg.exec()
         draft = dlg.draft
@@ -3224,7 +3222,7 @@ class LayersPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        top = self.header_section = Section("图层")
+        top = Section("图层")
         # 洋葱皮：多层文档里专注当前这一层，其余层压暗（纯显示，不影响导出）
         self.onion_btn = QToolButton()
         self.onion_btn.setFixedSize(20, 20)

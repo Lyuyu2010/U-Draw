@@ -145,18 +145,19 @@ def verify_symmetry():
 
 
 def verify_fold(app, window):
-    dock = window.workspace_docks["presets"]
+    split = window.canvas_split
     panel = window.preset_bar
     for height in (243, 318):
-        window.resizeDocks([dock], [height], Qt.Vertical)
+        total = sum(split.sizes())
+        split.setSizes([total - height, height])
         app.processEvents()
         before = panel.height()
         panel.chev.click()
         app.processEvents()
-        assert panel.height() <= 2
+        assert panel.height() == 25
         panel.chev.click()
         app.processEvents()
-        assert panel.height() == before, (before, panel.height())
+        assert panel.height() == before, (before, panel.height(), split.sizes())
     before = panel.height()
     panel.chev.click()
     window._save_window_state()

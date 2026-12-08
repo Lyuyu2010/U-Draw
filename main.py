@@ -175,11 +175,8 @@ def run_check(out_path: str) -> int:
     # 工作区与色板
     from panels import Section as _Sec, SwatchGrid as _SG
     _sg = _SG()
-    _workspace = _MW()
-    _dock = _workspace.workspace_docks["color"]
-    _dock.setFloating(True)
-    lines.append("workspace_docks=%d floating=%s swatch=%dx%d/%dpx section_scroll=%s" % (
-        len(_workspace.workspace_docks), _dock.isFloating(), _sg.COLS, _sg.ROWS, _sg.height(),
+    lines.append("splits=%d swatch=%dx%d/%dpx section_scroll=%s" % (
+        len(_MW.SPLIT_KEYS), _sg.COLS, _sg.ROWS, _sg.height(),
         getattr(_Sec("x", None, scroll=True), "_scroll", None) is not None))
 
     # v2.3.0：缩放跟随鼠标 + 铺满画布的色块吸附
